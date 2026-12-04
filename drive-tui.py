@@ -5773,7 +5773,7 @@ class DriveMappingsView(PTScreen):
                 for path in sorted(paths)]
         if self.fragment_settings is not None:
             self.lines += self.configured_drive_rows()
-        self.table = RowsControl(lambda: self.lines, cache=True)
+        self.table = RowsControl(self.display_lines, cache=True)
         self.horizontal = HorizontalBar(self.table)
         self.focus = self.table
         table_bindings(self, self.table)
@@ -5784,6 +5784,17 @@ class DriveMappingsView(PTScreen):
             Window(self.horizontal, height=1),
             Window(FormattedTextControl('F7 / Esc: close'), height=1),
         ]), title='Drives', key_bindings=self.keys)
+
+    def display_lines(self):
+        # Keep semantic loading strings intact while styling their individual glyphs.
+        if getattr(self, '_display_source', None) is not self.lines:
+            self._display_source = self.lines
+            self._display_lines = [
+                [(style + (' fg:#ffd700' if char.isdigit() else
+                           ' fg:#888888' if char == '/' else ''), char)
+                 for style, text in row for char in text]
+                for row in self.lines]
+        return self._display_lines
 
     def start(self):
         if self.fragment_settings is not None:

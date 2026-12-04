@@ -792,7 +792,8 @@ TB/PB. Counts refer to catalog records; move counts identify records in a differ
 database from their planned destination. New unregistered destinations are included
 without creating/activating them. Statistics load in the background; `?/?` appears
 until ready, animating one placeholder at a time (`·/?` then `?/·`) every 0.5 seconds,
-left to right and then down to the next line. Other placeholders stay `?/?`. Loading placeholders and totals share the drive’s green/red color.
+left to right and then down to the next line. Other placeholders stay `?/?`. Loading markers share the drive’s green/red color; all `/` characters are gray
+and numeric characters are gold.
 Available drive labels are green; unavailable labels are red. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
 The fragment map includes saved SQL routes, startup proposals and the main database.
 Unavailable configured drives remain listed in red, with statistics from the saved

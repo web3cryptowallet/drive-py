@@ -211,6 +211,9 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     for title in ('Alias · source prefix → local path', 'Namespaces',
                                   'Fragment map · path → database', 'Configured drives · alias : files, bytes'):
                         self.assertIn(title, text)
+                    rendered = [part for row in view.display_lines() for part in row]
+                    self.assertTrue(all(style.endswith('fg:#ffd700') for style, char in rendered if char.isdigit()))
+                    self.assertTrue(all(style.endswith('fg:#888888') for style, char in rendered if char == '/'))
                     self.assertEqual(fs.db.fragment_routes(), {})
                 finally:
                     fs.db.conn.close()
