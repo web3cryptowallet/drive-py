@@ -5710,11 +5710,27 @@ class DriveMappingsView(PTScreen):
     def __init__(self, browser):
         super().__init__(browser)
         self.lines = [[('class:header', 'Alias · source prefix → local path')]]
+        def available(path):
+            if path == '0' or not os.path.exists(path):
+                return False
+            # Empty mount directories can survive after a removable drive is detached.
+            if any(path.startswith(root + '/') for root in ('/media', '/mnt', '/run/media')):
+                parent = os.path.abspath(path)
+                while parent != '/':
+                    if os.path.ismount(parent):
+                        return True
+                    parent = os.path.dirname(parent)
+                return False
+            return True
+        self.fragment_style = lambda path: (
+            'ansicyan bold class:literal' if path == '/' or available(get_real_path(path))
+            else 'class:red bold class:literal')
         def path_fragment(path):
-            return ('class:green class:literal' if path != '0' and os.path.exists(path)
+            return ('class:green class:literal' if available(path)
+
                     else 'class:red class:literal', path)
         def mapping_row(alias, source, local):
-            return [('ansicyan bold class:literal', alias),
+            return [('ansicyan bold class:literal' if available(local) else 'class:red bold class:literal', alias),
                     ('', ' · '), path_fragment(source) if source != '—' else ('', source), ('', ' → '),
                     path_fragment(local)]
         self.task = None
@@ -5746,14 +5762,14 @@ class DriveMappingsView(PTScreen):
             paths = {'/': db.db_path, **db.fragment_routes(), **self.fragment_routes}
             self.lines += [[('', '')], [('class:header', 'Fragment map · path → database')]]
             self.lines += [
-                [('ansicyan bold class:literal', path), ('', ' → '),
+                [(self.fragment_style(path), path), ('', ' → '),
                  ('class:literal', str(filename))]
                 for path, filename in sorted(paths.items())]
             self.lines += [[('', '')], [('class:header',
                 'Fragments · path : files-to-move/files, bytes-to-move/bytes')]]
             self.fragment_start = len(self.lines)
             self.lines += [[('', '')]] + [
-                [('ansicyan bold class:literal', path), ('', ' : ?/?, ?/?')]
+                [(self.fragment_style(path), path), ('', ' : ?/?, ?/?')]
                 for path in sorted(paths)]
         self.table = RowsControl(lambda: self.lines, cache=True)
         self.horizontal = HorizontalBar(self.table)
@@ -5785,7 +5801,7 @@ class DriveMappingsView(PTScreen):
         for path, values in sorted(report.items()):
             counts = f"{values['files_to_move']}/{values['files']}"
             sizes = f"{scan_size(values['bytes_to_move'])}/{scan_size(values['bytes'])}"
-            rows.append([('ansicyan bold class:literal', path), ('', f' : {counts}, {sizes}')])
+            rows.append([(self.fragment_style(path), path), ('', f' : {counts}, {sizes}')])
         self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows
         self.invalidate()
 

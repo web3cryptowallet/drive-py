@@ -793,6 +793,8 @@ database from their planned destination. New unregistered destinations are inclu
 without creating/activating them. Statistics load in the background; `?/?` appears
 until ready. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
 The fragment map includes saved SQL routes, startup proposals and the main database.
+Unavailable configured drives remain listed in red, with statistics from the saved
+catalog. Empty directories under /media, /mnt and /run/media require a mounted ancestor.
 Memory/Redis and in-memory SQLite show path mappings without file-backed stats.
 
 **F7** opens drive mappings; **o** toggles one/all expansion levels.

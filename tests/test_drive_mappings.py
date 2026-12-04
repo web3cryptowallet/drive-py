@@ -143,6 +143,7 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     fs.db.add_scanned_file('/disk/placed', 'md5:placed', 1_000_000_000)
                     fs.db.stores[''].add_scanned_file('/disk/pending', 'md5:pending', 2_000_000_000)
                     fs.db.stores[''].add_scanned_file('/disk/photos/old', 'md5:old', 3_000_000)
+                    fs.db.add_scanned_file('/offline/saved', 'md5:offline', 7_000_000)
                     changes = fs.db.conn.total_changes
                     with patch.object(fs.db, 'get_children', side_effect=AssertionError('F7 migrated a directory')), \
                             patch.object(tui.os.path, 'ismount', side_effect=lambda path: path == str(local)):
@@ -153,10 +154,14 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(stats, ['/ : 0/0, 0.0 B/0.0 B',
                                              '/disk : 1/2, 2.0 GB/3.0 GB',
                                              '/disk/photos : 1/1, 3.0 MB/3.0 MB',
-                                             '/offline : 0/0, 0.0 B/0.0 B'])
+                                             '/offline : 0/1, 0.0 B/7.0 MB'])
                     self.assertLess(text.index(':/ → /'), text.index('/disk :'))
                     self.assertIn('Alias · source prefix → local path', text)
                     self.assertIn('Namespaces', text)
+                    parts = [part for row in view.lines for part in row]
+                    self.assertIn(('class:red bold class:literal', '/offline'), parts)
+                    self.assertIn(('class:red bold class:literal', 'offline'), parts)
+                    self.assertIn(('class:red class:literal', str(root / 'absent')), parts)
                     self.assertIn('Fragments · path : files-to-move/files, bytes-to-move/bytes', text)
                     for prose in ('SQLite drive map', 'Split routing', '-refragment', ' · active', ' · mounted'):
                         self.assertNotIn(prose, text)
