@@ -778,7 +778,7 @@ Shift filename-scrolling shortcuts remain listed.
 ## Drive paths and fragment statistics
 
 **F7** shows configured paths and built-in `@:`, `~0:/`, `:/` mappings, then
-fragment rows at the bottom:
+a fragment map (`path → database`) and fragment statistics at the bottom:
 
 ```text
 path : files-to-move/files, bytes-to-move/bytes
@@ -792,8 +792,7 @@ TB/PB. Counts refer to catalog records; move counts identify records in a differ
 database from their planned destination. New unregistered destinations are included
 without creating/activating them. Statistics load in the background; `?/?` appears
 until ready. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
-No explanatory paragraphs, mount-state labels or database filenames are inserted
-into the table.
+The fragment map includes saved SQL routes, startup proposals and the main database.
 Memory/Redis and in-memory SQLite show path mappings without file-backed stats.
 
 **F7** opens drive mappings; **o** toggles one/all expansion levels.

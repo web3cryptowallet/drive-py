@@ -5743,10 +5743,15 @@ class DriveMappingsView(PTScreen):
                        ]
         self.fragment_start = len(self.lines)
         if self.fragment_settings is not None:
+            paths = {'/': db.db_path, **db.fragment_routes(), **self.fragment_routes}
+            self.lines += [[('', '')], [('class:header', 'Fragment map · path → database')]]
+            self.lines += [
+                [('ansicyan bold class:literal', path), ('', ' → '),
+                 ('class:literal', str(filename))]
+                for path, filename in sorted(paths.items())]
             self.lines += [[('', '')], [('class:header',
                 'Fragments · path : files-to-move/files, bytes-to-move/bytes')]]
             self.fragment_start = len(self.lines)
-            paths = {'/': db.db_path, **db.fragment_routes(), **self.fragment_routes}
             self.lines += [[('', '')]] + [
                 [('ansicyan bold class:literal', path), ('', ' : ?/?, ?/?')]
                 for path in sorted(paths)]

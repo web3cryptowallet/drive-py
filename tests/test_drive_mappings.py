@@ -187,7 +187,9 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                 text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
                 self.assertIn('/proposed : 0/0, 0.0 B/0.0 B', text)
                 self.assertNotIn('-refragment', text)
-                self.assertNotIn(proposed, text)
+                self.assertIn(f'/proposed → {proposed}', text)
+                self.assertIn(f'/ → {main}', text)
+                self.assertLess(text.index('/proposed →'), text.index('/proposed :'))
                 self.assertFalse(Path(proposed).exists())
                 self.assertEqual(fs.db.fragment_routes(), {})
             finally:
