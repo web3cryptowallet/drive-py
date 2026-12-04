@@ -122,20 +122,15 @@ class VirtualFS:
         node.info['_navigation_path'] = path
         return node
 
-    def _child(self, parent, name):
-        node = self._lookup_child(parent, name)
+    def _child(self, parent, name, *, catalog_lookup=None, catalog_root=None, stat_info=None):
+        node = self._lookup_child(parent, name, catalog_lookup=catalog_lookup,
+                                  catalog_root=catalog_root, stat_info=stat_info)
         route = parent.info.get('_navigation_path')
         if node is not None and route:
             node = self._with_navigation_path(node, route.rstrip('/') + '/' + name)
         return node
 
-    def _catalog_for_local_path(self, path):
-        """Reuse a catalog node by lexical disk path, without resolving symlinks."""
-        if path.startswith(('/~:', '/@:')):
-            return None
-        local = os.path.normpath(get_real_path(path))
-        if local == '/':
-            return None
+    def _catalog_paths(self, path, local):
         candidates = [local, '/:' + local, self._home_identity(path)]
         for alias, root in sorted(aliases.items(), key=lambda item: len(item[1]), reverse=True):
             if root == '0':
@@ -143,11 +138,22 @@ class VirtualFS:
             root = os.path.abspath(os.path.expanduser(root)).rstrip('/') or '/'
             if local == root or local.startswith(root.rstrip('/') + '/'):
                 candidates.append('/' + alias + '/' + local[len(root):].lstrip('/'))
+        return candidates
+
+    def _catalog_for_local_path(self, path, *, catalog_lookup=None, catalog_root=None):
+        """Reuse a catalog node by lexical disk path, without resolving symlinks."""
+        if path.startswith(('/~:', '/@:')):
+            return None
+        local = os.path.normpath(get_real_path(path))
+        if local == '/':
+            return None
+        candidates = self._catalog_paths(path, local)
+        lookup = catalog_lookup or self.db.get_child
         for candidate in candidates:
             _, parts = normalize_path(candidate)
-            node = self.db.get_root()
+            node = catalog_root if catalog_root is not None else self.db.get_root()
             for part in parts:
-                node = self.db.get_child(node, part)
+                node = lookup(node, part)
                 if node is None:
                     break
             if node is not None and os.path.normpath(get_real_path(node.id)) == local:
@@ -158,14 +164,15 @@ class VirtualFS:
                 return node
         return None
 
-    def _lookup_child(self, parent, name):
+    def _lookup_child(self, parent, name, *, catalog_lookup=None, catalog_root=None, stat_info=None):
         if parent.id == '' and name in ('/', ':') and os.name == 'posix':
             return VFSNode('/:', '/', True, parent_id='', info={'path': ':/', 'status': 'new', '_navigation_path': '/:'})
-        node = self.db.get_child(parent, name)
+        node = (catalog_lookup or self.db.get_child)(parent, name)
         if node is not None:
             return node
         path = parent.id + '/' + name
-        catalog = self._catalog_for_local_path(path)
+        catalog = self._catalog_for_local_path(path, catalog_lookup=catalog_lookup,
+                                                catalog_root=catalog_root)
         if catalog is not None:
             return catalog
         canonical = self._home_identity(path)
@@ -175,40 +182,95 @@ class VirtualFS:
             # can canonicalize back to the very path being traversed.
             if os.path.normpath(get_real_path(canonical)) != os.path.normpath(get_real_path(path)):
                 canonical = path
-            node = self._local_node(canonical, canonical.rpartition('/')[0])
+            node = self._local_node(canonical, canonical.rpartition('/')[0], stat_info=stat_info)
             if node is not None:
                 from copy import copy
                 node = copy(node)
                 node.name = name
                 return node
-        return self._local_node(path, parent.id)
+        return self._local_node(path, parent.id, stat_info=stat_info)
 
-    def _local_node(self, path, parent_id):
-        real = get_real_path(path)
-        try:
-            st = os.stat(real) if os.path.exists(real) else os.lstat(real)
-        except OSError:
+    def _local_node(self, path, parent_id, *, stat_info=None):
+        info = get_stat_info(path) if stat_info is None else stat_info
+        if not info.get('exists') and not info.get('is_symlink'):
             return None
-        node = VFSNode(path, path.rsplit('/', 1)[-1], os.path.isdir(real),
-                       size=st.st_size, parent_id=parent_id,
+        size = info.get('size', 0)
+        if not info.get('exists') and info.get('is_symlink'):
+            try:
+                size = os.lstat(get_real_path(path)).st_size
+            except OSError:
+                return None
+        node = VFSNode(path, path.rsplit('/', 1)[-1], info.get('is_dir', False),
+                       size=size, parent_id=parent_id,
                        info={'path': path, 'hashinfo': None, 'status': 'new'})
         if parent_id == "":
             self._local_nodes[path] = node
         return node
 
-    def list_nodes(self, node=None):
+    def list_nodes(self, node=None, *, infos=None):
         """Merge immediate disk entries with database nodes without changing storage."""
         node = node or self.cwd
         children = {child.name: child for child in self.db.get_children(node)}
+        # Bound catalog work by directories/namespaces, not by disk entry count.
+        catalog_children = {node.id: children.copy()}
+        catalog_root = self.db.get_root()
+
+        def directory_children(parent):
+            if parent.id not in catalog_children:
+                catalog_children[parent.id] = {child.name: child for child in self.db.get_children(parent)}
+            return catalog_children[parent.id]
+
+        def lookup(parent, name):
+            return directory_children(parent).get(name)
+
+        # Resolve equivalent catalog directories once, then merge their children.
+        real = os.path.normpath(get_real_path(node.id)) if node.id else None
+        equivalent = {}
+        if node.id and not node.id.startswith(('/~:', '/@:')):
+            for candidate in self._catalog_paths(node.id, real):
+                parent = catalog_root
+                for part in normalize_path(candidate)[1]:
+                    parent = lookup(parent, part)
+                    if parent is None:
+                        break
+                if parent is not None and (parent.id == '' and real == '/' or
+                        os.path.normpath(get_real_path(parent.id)) == real):
+                    for name, child in directory_children(parent).items():
+                        # Catalog aliases at the virtual root may refer elsewhere.
+                        if parent.id == '' and os.path.normpath(get_real_path(child.id)) != os.path.join(real, name):
+                            continue
+                        equivalent.setdefault(name, child)
+        canonical_parent = self._home_identity(node.id) if node.id else ''
+        # A child that is itself a mount/home root needs full path equivalence.
+        boundary_names = set()
+        if node.id:
+            for target in [os.path.expanduser('~'), *aliases.values()]:
+                if target == '0':
+                    continue
+                target = os.path.normpath(os.path.abspath(os.path.expanduser(target)))
+                if os.path.dirname(target) == real:
+                    boundary_names.add(os.path.basename(target))
+        stats = {}
         # The empty root is a virtual collection of drives, not the host root.
         if node.id:
             try:
                 with os.scandir(get_real_path(node.id)) as entries:
                     for entry in entries:
+                        info = get_stat_info(entry.path, entry=entry)
                         if entry.name not in children:
-                            child = self._child(node, entry.name)
+                            if entry.name in boundary_names:
+                                child = self._child(node, entry.name, catalog_lookup=lookup,
+                                                    catalog_root=catalog_root, stat_info=info)
+                            elif entry.name in equivalent:
+                                from copy import copy
+                                child = copy(equivalent[entry.name])
+                                child.info = dict(child.info)
+                            else:
+                                child = self._local_node(canonical_parent + '/' + entry.name,
+                                                         canonical_parent, stat_info=info)
                             if child:
                                 children[entry.name] = child
+                        stats[entry.name] = info
             except OSError:
                 pass
         else:
@@ -225,9 +287,13 @@ class VirtualFS:
             children = {name: self._with_navigation_path(child, route.rstrip('/') + '/' + name)
                         for name, child in children.items()}
         for child in children.values():
+            info = stats.get(child.name)
+            if info is None:
+                info = get_stat_info(child.id)
+            if infos is not None:
+                infos[child.id] = info
             if child.info.get('status') != 'new':
-                child.info['status'] = ('tracked' if os.path.exists(get_real_path(child.id))
-                                        else 'deleted')
+                child.info['status'] = 'tracked' if info.get('exists') else 'deleted'
         return sorted(children.values(), key=lambda child: (child.id != '/:', not child.is_dir, child.name))
 
     def listdir(self, node = None):
@@ -297,6 +363,12 @@ class VirtualFS:
     def get_hash_dups(self, file_hash):
         """Returns a set of paths that share the same hash."""
         return self.db.get_hash_dups(file_hash) if file_hash else []
+
+    def get_hash_counts(self, hashes):
+        hashes = set(digest for digest in hashes if digest)
+        if isinstance(self.db, SQLiteDBAdapter):
+            return self.db.get_hash_counts(hashes)
+        return {digest: len(self.get_hash_dups(digest)) for digest in hashes}
 
     # INSPECT FILE METADATA AND DUPLICATE CONTENT ]
     # LOOK UP A NODE BY VIRTUAL PATH [

@@ -48,7 +48,7 @@ class ProblemFilesTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
             try:
                 await asyncio.sleep(.05)
-                pipe.send_text('\x15')
+                pipe.send_text('\x0e')
                 await asyncio.sleep(.05)
                 self.assertFalse(browser.show_problem_files)
                 names = {row['name'] for row in browser.rows}
@@ -57,7 +57,7 @@ class ProblemFilesTests(unittest.IsolatedAsyncioTestCase):
                 browser.toggle_graphics()
                 self.assertNotIn('missing.txt', {row['name'] for row in browser.rows})
                 self.assertIn('unknown.txt', {row['name'] for row in browser.rows})
-                pipe.send_text('\x15')
+                pipe.send_text('\x0e')
                 await asyncio.sleep(.05)
                 self.assertTrue({'unknown.txt', 'unknown.png', 'missing.png'} <= {row['name'] for row in browser.rows})
             finally:

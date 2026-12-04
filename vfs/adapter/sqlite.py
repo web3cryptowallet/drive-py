@@ -69,6 +69,12 @@ class SQLiteDBAdapter(BaseDBAdapter):
                 VALUES ('', '', 1, 0, NULL, '{}')
             """)
 
+    def fragment_routes(self):
+        """Read the authoritative active drive-to-database map without migrating."""
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_fragments'").fetchone():
+            return {}
+        return dict(self.conn.execute('SELECT prefix,filename FROM db_fragments ORDER BY prefix'))
+
     def drop_tables(self):
         print("sqlite: drop tables")
         self.conn.executescript("""
@@ -468,6 +474,24 @@ class SQLiteDBAdapter(BaseDBAdapter):
     def get_hash_dups(self, hash_id):
         rows = self.conn.execute("SELECT path FROM hashes WHERE hash_id = ?", (hash_id,)).fetchall()
         return {row["path"] for row in rows}
+
+    def get_hash_counts(self, hashes):
+        return self._get_hash_counts(hashes, ['hashes'])
+
+    def _get_hash_counts(self, hashes, tables):
+        """Count distinct paths in bounded indexed batches without loading paths."""
+        hashes = list(dict.fromkeys(digest for digest in hashes if digest))
+        counts = dict.fromkeys(hashes, 0)
+        batch_size = max(1, 900 // len(tables))
+        for start in range(0, len(hashes), batch_size):
+            batch = hashes[start:start + batch_size]
+            placeholders = ','.join('?' for _ in batch)
+            selects = [f'SELECT hash_id,path FROM {table} WHERE hash_id IN ({placeholders})'
+                       for table in tables]
+            sql = ('SELECT hash_id,COUNT(DISTINCT path) FROM (' + ' UNION ALL '.join(selects)
+                   + ') GROUP BY hash_id')
+            counts.update(self.conn.execute(sql, batch * len(tables)).fetchall())
+        return counts
 
     # QUERY SQLITE NODES AND DUPLICATES ]
 

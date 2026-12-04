@@ -13,7 +13,7 @@ Uses the existing VFS, drive.load_log and optional config.sh drive mappings.
 Controls: arrows/PageUp/PageDown/Home/End, Enter to open, Escape/Backspace to
 parent (restores selection), Tab to scroll file info, n display mode, t theme,
 F5 refresh, q/Ctrl-C quit. h opens context help, s opens the live scanner/map,
-a opens Actions, Delete queues removal, Shift+Delete queues descendants/duplicates,
+a opens Actions, Delete confirms removal, Shift+Delete queues descendants/duplicates,
 and Ctrl+Y copies info using wl-copy/xclip/xsel or terminal OSC 52.
 Name is clipped before left-aligned Size/Dups; scrollbar is always present.
 Listing merges local files through VFS without promoting them to tracked data.
@@ -277,7 +277,7 @@ try:
     from prompt_toolkit.mouse_events import MouseEventType, MouseButton
     from prompt_toolkit.styles import DynamicStyle, Style
     from prompt_toolkit.utils import get_cwidth
-    from prompt_toolkit.widgets import Box, Button, Frame, TextArea
+    from prompt_toolkit.widgets import Box, Button, Checkbox, Frame, TextArea
 except ImportError as exc:
     raise SystemExit('Install prompt_toolkit: python -m pip install prompt_toolkit') from exc
 # LOAD PROMPT TOOLKIT WITH A CLEAR MISSING DEPENDENCY ERROR ]
@@ -711,16 +711,157 @@ def bookmark_label(style, text, marked, offset=1):
             (style, text[offset + 1:])]
 # HIGHLIGHT ONLY THE BOOKMARK MARKER, RETAINING ROW BACKGROUND AND WIDTHS ]
 # MANAGE TITLE CONTROL [
+def file_content_preview(path, mode, width, height, *, offset=0, with_offset=False):
+    """Read one bounded file page and optionally return its next byte offset."""
+    start = max(0, int(offset))
+    width, height = max(1, width), max(1, height)
+    def result(rows, consumed):
+        return (rows, start + consumed) if with_offset else rows
+    try:
+        import stat
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return result(['Preview unavailable: not a regular file'[:width]], 0)
+        with open(path, 'rb') as source:
+            file_size = os.fstat(source.fileno()).st_size
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return result(['Preview unavailable: not a regular file'[:width]], 0)
+            source.seek(start)
+            data = source.read(min(65536, max(1, width * height * 4)))
+    except OSError as error:
+        return result([f'Preview unavailable: {error}'[:width]], 0)
+    if mode == 'hex':
+        digits = max(8, len(f'{start + len(data):x}'))
+        fixed = digits + 3
+        show_offset = width >= fixed + 4
+        count = max(1, (width - (fixed if show_offset else 1)) // 4)
+        consumed = min(len(data), count * height)
+        rows = []
+        for index in range(0, consumed, count):
+            chunk = data[index:min(index + count, consumed)]
+            ascii_text = ''.join(chr(byte) if 32 <= byte <= 126 else '.' for byte in chunk)
+            prefix = f'{start + index:0{digits}x}  ' if show_offset else ''
+            row = prefix + chunk.hex(' ').ljust(3 * count - 1) + '  ' + ascii_text
+            rows.append(row[:width])
+        return result(rows, consumed)
+    # Track consumed source bytes so text paging neither skips wrapped lines nor
+    # starts the next page inside a valid UTF-8 character.
+    import codecs
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+    rows, line, cells, consumed = [], '', 0, 0
+    for index, byte in enumerate(data):
+        decoded = decoder.decode(bytes((byte,)), final=(index == len(data) - 1 and start + len(data) >= file_size))
+        if not decoded:
+            continue
+        for char in decoded:
+            if char == '\n':
+                rows.append(line)
+                line, cells = '', 0
+                consumed = index + 1
+                if len(rows) == height:
+                    return result(rows, consumed)
+                continue
+            char = char if char.isprintable() else ' '
+            char_cells = get_cwidth(char)
+            if char_cells > width:
+                char, char_cells = '?', 1
+            if cells + char_cells > width:
+                rows.append(line)
+                if len(rows) == height:
+                    return result(rows, consumed)
+                line, cells = '', 0
+            line += char
+            cells += char_cells
+            consumed = index + 1
+    if line:
+        rows.append(line)
+    return result(rows[:height], consumed)
+
+
 class TitleControl(UIControl):
+    def __init__(self, browser=None):
+        self.browser = browser
+        super().__init__()
+
     # CREATE CONTENT FOR TITLE CONTROL [
     def create_content(self, width, height):
         title = 'drive.py — file manager'
+        if self.browser is not None:
+            title += f' · z:{getattr(self.browser, "file_sort_mode", "name")}'
         text = ' ' * max(0, (width - get_cwidth(title)) // 2) + title
-        return UIContent(get_line=lambda _: [('', text)], line_count=1,
+        locked = self.browser is not None and getattr(self.browser.vfs, 'instance_lock', None)
+        status = locked.status() if locked else None
+        if status and status['external'] and status['held']:
+            prefix = ' 🔒 ● '
+            fragments = [('bg:#cc0000 fg:#ffffff', ' 🔒 '),
+                         ('bg:#cc0000 fg:' + ('#00cc55' if status['running'] else '#ff5555'), '● '),
+                         ('', text[get_cwidth(prefix):])]
+        else:
+            fragments = [('', text)]
+        return UIContent(get_line=lambda _: fragments, line_count=1,
                          show_cursor=False)
     # CREATE CONTENT FOR TITLE CONTROL ]
+
+    def mouse_handler(self, event):
+        lock = self.browser is not None and getattr(self.browser.vfs, 'instance_lock', None)
+        if (not lock or event.event_type != MouseEventType.MOUSE_UP
+                or event.button != MouseButton.LEFT
+                or not 0 <= event.position.x < get_cwidth(' 🔒 ● ')):
+            return NotImplemented
+        status = lock.status()
+        if not status['external'] or not status['held']:
+            return NotImplemented
+        circle = '🟢' if status['running'] else '🔴'
+        self.browser.show_notification(
+            f"Database: {status['database']}\nLock file: {status['path']}\n"
+            f"Lock: {'held' if status['held'] else 'released'} · PID: {status['pid']}\n"
+            f"{circle} Process: {'running' if status['running'] else 'not running'}")
+        return None
 # MANAGE TITLE CONTROL ]
 # MANAGE FILES CONTROL [
+class DatabaseLockWaitView:
+    """Wait for another instance before opening any database connection."""
+    def __init__(self, database, *, input=None, output=None):
+        from types import SimpleNamespace
+        from vfs.instance_lock import DatabaseLockObserver
+        self.vfs = SimpleNamespace(instance_lock=DatabaseLockObserver(database))
+        self.database = database
+        self.notice = ''
+        keys = KeyBindings()
+        for key in ('q', 'c-c', 'f10', 'escape'):
+            keys.add(key)(lambda event: event.app.exit(result=None))
+        self.app = Application(layout=Layout(HSplit([
+            Window(TitleControl(self), height=1),
+            Window(FormattedTextControl(
+                'Database is locked by another app instance.\n'
+                'Click the red lock for owner details.\n'
+                'Waiting for release; q / F10 quits.'), height=3),
+            Frame(Window(FormattedTextControl(lambda: self.notice)), title='Notification'),
+        ])), key_bindings=keys, full_screen=True, mouse_support=True,
+            input=input, output=output)
+        self.app.pre_run_callables.append(self.start_polling)
+
+    def show_notification(self, message):
+        self.notice = message
+        self.app.invalidate()
+
+    def start_polling(self):
+        from vfs.instance_lock import DatabaseInstanceLock, DatabaseLocked
+        async def poll():
+            while True:
+                try:
+                    lock = DatabaseInstanceLock(self.database)
+                except DatabaseLocked:
+                    self.app.invalidate()
+                    await asyncio.sleep(1)
+                except OSError as error:
+                    self.app.exit(exception=error)
+                    return
+                else:
+                    self.app.exit(result=lock)
+                    return
+        self.app.create_background_task(poll())
+
+
 class FilesControl(UIControl):
     # INITIALIZE FILES CONTROL [
     def __init__(self, browser, header=False):
@@ -1025,6 +1166,8 @@ def normalize_bookmark_path(path):
 # USE CONFIGURED VFS IDENTITY FOR ALIASES, MOUNT PATHS AND REPORT PREFIXES ]
 # BROWSE FILES AND COORDINATE QUICK VIEW AND POPUPS [
 class DriveBrowser:
+    FILE_SORT_MODES = ('name', 'size', 'dups', 'dups-size', 'size-dups')
+
     # INITIALIZE DRIVE BROWSER [
     def __init__(self, vfs, *, path=None, input=None, output=None):
         import sys
@@ -1039,6 +1182,7 @@ class DriveBrowser:
         self.image_previews = True
         self.info_directory = True
         self.graphics_mode = False
+        self.file_sort_mode = 'name'
         self.thumbnail_cache_clearing = False
         self.grid_scroll_to_tile = None
         self.thumbnail_order = 'sequence'
@@ -1166,6 +1310,7 @@ class DriveBrowser:
         self.directory_counts = DirectoryCounts(self.vfs.db)
         self.directory_count_pending = {}
         self.directory_count_task = None
+        self.directory_empty_task = None
         self.scan_statistics_scope = 'current'
         self.conversions = ConversionQueue(self.vfs.db)
         self.db_trash = DBTrash(self.vfs.db)
@@ -1299,7 +1444,8 @@ class DriveBrowser:
         bind(['l'], lambda event: self.push(HistoryView(self)))
         bind(['a'], lambda event: self.push(ActionsView(self)))
         bind(['f7'], lambda event: self.push(DriveMappingsView(self)))
-        bind(['s', 'f3'], lambda event: self.toggle_scanner())
+        bind(['s'], lambda event: self.toggle_scanner())
+        bind(['f3'], lambda event: self.cycle_file_preview())
         bind(['c-e'], lambda event: self.edit_conversion())
         bind(['Q'], lambda event: self.push(ConversionQueueView(self)))
         bind([' '], lambda event: self.toggle_scan_selection(), filter=files_focused)
@@ -1308,7 +1454,7 @@ class DriveBrowser:
         bind(['-'], lambda event: self.resize_icons(-1) if self.graphics_mode else self.clear_scan_selection(), filter=files_focused)
         bind(['R'], lambda event: self.reset_current_map())
         bind(['h'], lambda event: self.push(HelpView(self, 'File manager help', main_help(self.display_mode))))
-        bind(['delete'], lambda event: self.queue_remove())
+        bind(['delete'], lambda event: self.trash_selected(disk=True))
         bind(['s-delete'], lambda event: self.queue_remove(all_duplicates=True))
         bind(['c-y'], lambda event: self.copy_info(), eager=True)
         bind(['c-o'], lambda event: self.open_default(), eager=True)
@@ -1328,6 +1474,7 @@ class DriveBrowser:
         bind(['left'], lambda event: self.move(-1) if self.graphics_mode else self.parent(), filter=files_focused)
         bind(['tab'], lambda event: self.focus_main(1))
         bind(['s-tab'], lambda event: self.focus_main(-1))
+        bind(['z'], lambda event: self.cycle_file_sort(), eager=True)
         bind(['g'], lambda event: self.toggle_graphics())
         bind(['G'], lambda event: self.cycle_thumbnail_order(), filter=files_focused)
         bind(['k'], lambda event: self.clear_preview_cache(False), filter=files_focused)
@@ -1336,7 +1483,8 @@ class DriveBrowser:
         bind(['X'], lambda event: self.toggle_blacklist())
         bind(['L'], lambda event: self.show_blacklist())
         bind(['c-b'], lambda event: self.toggle_blacklist_visibility())
-        bind(['c-u'], lambda event: self.toggle_problem_files(), eager=True)
+        bind(['c-u'], lambda event: self.swap_panels(), eager=True)
+        bind(['c-n'], lambda event: self.toggle_problem_files(), eager=True)
         bind(['c-d'], lambda event: self.trash_selected())
         bind(['d'], lambda event: self.push(DBTrashView(self)))
         bind(['u'], lambda event: self.expand_subdirs(), eager=True)
@@ -1349,6 +1497,11 @@ class DriveBrowser:
                           ('home', 'first'), ('end', 'last')]:
             bind([key], lambda event, step=step: self.move_info_duplicate(step),
                  filter=has_focus(self.info), eager=True)
+        content_preview = Condition(lambda: getattr(self, 'file_preview_range', None) is not None
+                                    and getattr(self, 'file_preview_mode', None) in ('hex', 'string'))
+        for key, step in [('s-pageup', -1), ('s-pagedown', 1)]:
+            bind([key], lambda event, step=step: self.page_file_preview(step),
+                 filter=content_preview & (files_focused | has_focus(self.info)), eager=True)
         bind(['right'], lambda event: self.open_duplicate(), filter=duplicate_focused, eager=True)
         bind(['left'], lambda event: self.app.layout.focus(self.control),
              filter=has_focus(self.info), eager=True)
@@ -1362,7 +1515,7 @@ class DriveBrowser:
         bind(['t'], lambda event: self.cycle_theme())
         bind(['f5', 'c-r'], lambda event: self.refresh(self.current_name()))
         layout = HSplit([
-            Window(TitleControl(), height=1, style='class:header'),
+            Window(TitleControl(self), height=1, style='class:header'),
             VSplit([
                 Frame(VSplit([
                     Window(width=1),
@@ -1400,6 +1553,7 @@ class DriveBrowser:
                       width=lambda: Dimension.exact((get_app().output.get_size().columns + 1) // 2)),
             ]),
         ])
+        self.panel_split = layout.children[1]
         layout.children.append(ConditionalContainer(VSplit([
             Button('Convert', width=9, handler=self.edit_conversion),
             Button('Queue +/-', width=11, handler=self.toggle_conversion),
@@ -1418,6 +1572,7 @@ class DriveBrowser:
                                after_render=self.draw_native_preview)
         if hasattr(self.app.input, 'vt100_parser'):
             self.app.input.vt100_parser = KittyReplyFilter(self.app.input.vt100_parser)
+        self.app.pre_run_callables.append(self.start_disk_monitor)
         self.app.pre_run_callables.append(self.start_conversions)
         self.app.pre_run_callables.append(self.start_history_writer)
         self.app.pre_run_callables.append(self.start_directory_counts)
@@ -1425,7 +1580,8 @@ class DriveBrowser:
     # OVERLAY TRANSIENT NOTIFICATIONS WITHOUT RESERVING A SCREEN ROW [
     def popup_layout(self, content):
         notice = ConditionalContainer(HSplit([Frame(Window(
-            FormattedTextControl(lambda: safe_text(self.clipboard_notice)), height=1,
+            FormattedTextControl(lambda: '\n'.join(safe_text(line) for line in self.clipboard_notice.split('\n'))),
+            height=lambda: max(1, len(self.clipboard_notice.split('\n'))),
             style=lambda: 'fg:#ffffff bg:#cc0000' if self.clipboard_notice_error else 'class:header'),
             title='Notification')],
             style=lambda: 'fg:#ffffff bg:#cc0000' if self.clipboard_notice_error else ''),
@@ -1438,9 +1594,10 @@ class DriveBrowser:
             filter=Condition(lambda: not self.scanners))])
         return NumberHighlight(FloatContainer(content, floats=[
             Float(content=notice, right=1, bottom=1,
-                  width=lambda: min(len(self.clipboard_notice) + 4,
+                  width=lambda: min(max((get_cwidth(line) for line in self.clipboard_notice.split('\n')), default=0) + 4,
                                     max(4, get_app().output.get_size().columns - 2)),
-                  height=3)]))
+                  height=lambda: min(max(3, len(self.clipboard_notice.split('\n')) + 2),
+                                     max(3, get_app().output.get_size().rows - 2)))]))
     # OVERLAY TRANSIENT NOTIFICATIONS WITHOUT RESERVING A SCREEN ROW ]
     # RESOLVE VFS IDENTITIES TO ORIGINAL LOCAL FILESYSTEM PATHS [
     def original_path(self, path):
@@ -1990,7 +2147,7 @@ class DriveBrowser:
     def is_trashed(self, path):
         return any(path == root or path.startswith(root.rstrip('/') + '/') for root in self.trashed_roots)
 
-    def trash_selected(self):
+    def trash_selected(self, disk=False):
         if self.screen_stack:
             return
         paths = tuple(sorted({row['node'].id for row in self.rows
@@ -1999,9 +2156,9 @@ class DriveBrowser:
             if not self.rows or self.rows[self.selected]['name'] == '..':
                 return
             paths = (self.rows[self.selected]['node'].id,)
-        self.push(RemoveDBConfirmView(self, paths))
+        self.push(RemoveDBConfirmView(self, paths, disk=disk))
 
-    def trash_paths(self, paths):
+    def trash_paths(self, paths, *, disk=False, remove_db=True, immediate=True):
         # An explicitly selected ancestor already includes its descendants.
         roots = tuple(path for path in paths if not any(
             path.startswith(parent.rstrip('/') + '/') for parent in paths if parent != path))
@@ -2014,15 +2171,36 @@ class DriveBrowser:
                     await asyncio.sleep(.02)
                 count = 0
                 for path in roots:
-                    present = os.path.exists(get_real_path(path))
-                    count += self.db_trash.move(path, archive=not present)
-                    self.action_history.add('reset scan info' if present else 'database trash', path)
+                    real = get_real_path(path)
+                    if disk:
+                        if immediate:
+                            if os.path.isdir(real) and not os.path.islink(real):
+                                shutil.rmtree(real)
+                            else:
+                                try:
+                                    os.unlink(real)
+                                except FileNotFoundError:
+                                    pass
+                            self.action_history.add('remove file', path)
+                        elif ('remove', path) not in self.actions:
+                            self.actions.append(('remove', path))
+                            self.action_history.add('queue remove', path)
+                    present = os.path.exists(real)
+                    if remove_db:
+                        archive = not present
+                        if disk and archive:
+                            stored = self.vfs.db.get_root()
+                            for part in path.strip('/').split('/'):
+                                stored = self.vfs.db.get_child(stored, part) if stored else None
+                            archive = stored is not None
+                        count += self.db_trash.move(path, archive=archive)
+                        self.action_history.add('reset scan info' if present else 'database trash', path)
                 self.trashed_roots = self.db_trash.roots()
                 self.vfs._local_nodes = {key: value for key, value in self.vfs._local_nodes.items()
                                          if not any(key == root or key.startswith(root.rstrip('/') + '/') for root in roots)}
                 self.scan_selection.difference_update(paths)
                 self.refresh(update_info=False)
-                self.show_notification(f'Removed {count} database records; disk files kept, ready to rescan')
+                self.show_notification(f'Removed {count} database records; ' + ('files removed' if disk and immediate else 'removal queued' if disk else 'disk files kept, ready to rescan'))
             except (ValueError, OSError, sqlite3.Error) as exc:
                 self.trashed_roots = self.db_trash.roots()
                 self.refresh(update_info=False)
@@ -2729,6 +2907,9 @@ class DriveBrowser:
         if self.cursor_busy():
             return False
         node = getattr(self, 'image_preview_node', None)
+        content_mode = getattr(self, 'file_preview_mode', None)
+        if node is None and content_mode in ('hex', 'string') and not self.info_directory and not self.video_path:
+            node = getattr(self, 'file_preview_node', None)
         if node is None or app.is_done or (self.screen_stack and
                 not isinstance(self.screen_stack[-1][0], BookmarksView)):
             return False
@@ -2737,6 +2918,9 @@ class DriveBrowser:
         geometry = (size.columns, size.rows, render.window_width if render else 37)
         if geometry == getattr(self, 'image_preview_geometry', None):
             return False
+        if content_mode in ('hex', 'string'):
+            self.preview_override = content_mode
+            self.preview_offset_override = getattr(self, 'file_preview_offset', 0)
         self.show_info(preview_node=node)
         app.invalidate()
         return True
@@ -2866,6 +3050,51 @@ class DriveBrowser:
         row['_display_label'] = (self.show_path_prefixes, label)
         return label
     # FORMAT RELATIVE OR PREFIXED FILE LABELS WITHOUT CHANGING ROW IDENTITIES ]
+    def sort_file_rows(self):
+        """Sort cached sibling rows, retaining expanded subtrees and selection."""
+        if not self.rows:
+            return
+        selected_row = self.rows[self.selected] if self.selected < len(self.rows) else None
+        directories = {row['name'] for row in self.rows if row['node'].is_dir and row['name'] != '..'}
+        children = {}
+        for row in self.rows:
+            parent = row['name'].rpartition('/')[0]
+            parent = parent if parent and parent in directories else ''
+            children.setdefault(parent, []).append(row)
+
+        def key(row):
+            node, name = row['node'], row['name']
+            group = -2 if name == '..' else -1 if node.id == '/:' else 0 if node.is_dir else 1
+            numeric = ()
+            if not node.is_dir:
+                size = node.size or 0
+                dups = row['dups'].strip('()')
+                dups = int(dups) if dups.isdigit() else -1
+                numeric = {'name': (), 'size': (-size,), 'dups': (-dups,),
+                           'dups-size': (-dups, -size), 'size-dups': (-size, -dups)}[self.file_sort_mode]
+            return (group, *numeric, name)
+
+        ordered = []
+        pending = list(reversed(sorted(children.get('', []), key=key)))
+        while pending:
+            row = pending.pop()
+            ordered.append(row)
+            if row['node'].is_dir:
+                pending.extend(reversed(sorted(children.get(row['name'], []), key=key)))
+        self.rows = ordered
+        self.selected = next((i for i, row in enumerate(self.rows) if row is selected_row), 0)
+        self.grid_layout_key = None
+        self.grid_positions = {}
+        self.grid_scroll_to_tile = None
+        self._filename_maximum_key = None
+
+    def cycle_file_sort(self):
+        modes = self.FILE_SORT_MODES
+        self.file_sort_mode = modes[(modes.index(self.file_sort_mode) + 1) % len(modes)]
+        self.sort_file_rows()
+        self.show_notification(f'Sort: {self.file_sort_mode}')
+        self.app.invalidate()
+
     # CURRENT NAME FOR DRIVE BROWSER [
     def current_name(self):
         return self.rows[self.selected]['name'] if self.rows else None
@@ -2916,6 +3145,15 @@ class DriveBrowser:
             self.end_working(notice)
 
     def refresh_rows(self, target=None, *, update_info=True, _entries=None, _infos=None):
+        if self.directory_empty_task is not None:
+            self.directory_empty_task.cancel()
+            self.directory_empty_task = None
+        try:
+            asyncio.get_running_loop()
+            defer_empty = hasattr(self, 'app')
+        except RuntimeError:
+            defer_empty = False
+        empty_pending = []
         if _entries is None and self.expansion_task is not None:
             self.expansion_task.cancel()
             self.expansion_task = None
@@ -2923,9 +3161,10 @@ class DriveBrowser:
             self.scan_selection.clear()
             self.expanded_dirs.clear()
             self.expansion_cwd = self.vfs.pwd()
+        listing_infos = {} if _infos is None else _infos
         if _entries is None:
             entries = []
-            pending = [(node.name, node) for node in reversed(self.vfs.list_nodes())]
+            pending = [(node.name, node) for node in reversed(self.vfs.list_nodes(infos=listing_infos))]
             seen = set()
             while pending:
                 name, node = pending.pop()
@@ -2940,7 +3179,7 @@ class DriveBrowser:
                 entries.append((name, node))
                 if node.is_dir and node.id in self.expanded_dirs and not self.excluded_directory(node):
                     pending.extend((name + '/' + child.name, child)
-                                   for child in reversed(self.vfs.list_nodes(node)))
+                                   for child in reversed(self.vfs.list_nodes(node, infos=listing_infos)))
             parent = self.vfs.get('..')
             if parent is not None:
                 entries.insert(0, ('..', parent))
@@ -2951,12 +3190,16 @@ class DriveBrowser:
         media_directories = {}
         image_directories = {}
         previous_dups = {row['node'].id: row.get('dups', '(0)') for row in self.rows}
+        hash_counts = (self.vfs.get_hash_counts(node.info.get('hashinfo') for _, node in entries
+                                              if not node.is_dir) if _entries is None else {})
         self.rows = []
         for name, node in entries:
             if name != '..' and (not self.show_blacklisted and any(
                     node.id == root or node.id.startswith(root.rstrip('/') + '/') for root in self.blacklist)):
                 continue
-            local_info = _infos[node.id] if _infos is not None else self.vfs.get_full_info(node, True)
+            local_info = listing_infos.get(node.id)
+            if local_info is None:
+                local_info = self.vfs.get_full_info(node, True)
             self.load_media_type(node, local_info)
             detected = node.info.get('media_type')
             media = not node.is_dir and (self.media_filter in ('all', 'media') if detected == 'audio'
@@ -2984,15 +3227,14 @@ class DriveBrowser:
             marker = {'new': '*', 'deleted': '!'}.get(status, ' ') if self.display_mode == 3 else '●'
             listing_empty = False
             if node.is_dir and name != '..' and exists:
-                try:
-                    with os.scandir(get_real_path(node.id)) as children:
-                        listing_empty = next(children, None) is None
-                except OSError:
-                    pass
+                if defer_empty:
+                    empty_pending.append(node.id)
+                else:
+                    listing_empty = self.directory_is_empty(node.id)
             count = (node.total_files if node.is_dir else
-                     (len(self.vfs.get_hash_dups(node.info.get('hashinfo'))) if _entries is None else 0))
+                     hash_counts.get(node.info.get('hashinfo'), 0))
             icon = self.file_icon({'name': name, 'node': node})
-            self.rows.append(dict(name=name, node=node, color=color, indicator=indicator, problem_file=problem_file,
+            self.rows.append(dict(name=name, node=node, color=color, indicator=indicator, problem_file=problem_file, disk_missing=not exists,
                                   listing_empty=listing_empty,
                                   label=f'{marker} {icon} {name}',
                                   size=('-' if node.is_dir else format_size(node.size, 1).strip()),
@@ -3019,12 +3261,15 @@ class DriveBrowser:
         if hasattr(self, 'app'):
             self.start_directory_counts()
         self.refresh_scan_symbols()
+        if empty_pending:
+            self.start_empty_directory_checks(empty_pending)
         self.grid_layout_key = None
         self.grid_positions = {}
         self._filename_maximum_key = None
         self.file_count_width = max([6] + [len(row['dups'].strip('()')) + 1 for row in self.directory_size_rows.values()])
         self.metadata_widths = (max([4] + [len(row['size']) for row in self.rows]) + 1,
                                 max([4] + [len(row['dups']) for row in self.rows]) + 3)
+        self.sort_file_rows()
         self.selected = next((i for i, row in enumerate(self.rows) if row['name'] == target), 0)
         if update_info:
             self.show_info(directory=not self.auto_quick_view or self.current_name() == '..')
@@ -3147,6 +3392,8 @@ class DriveBrowser:
                                                     max(self.metadata_widths[1], len(f'({count})') + 3))
                         else:
                             row['dups'] = '(?)'
+                    if self.file_sort_mode in ('dups', 'dups-size', 'size-dups'):
+                        self.sort_file_rows()
                     self.app.invalidate()
                     await asyncio.sleep(.05)
             finally:
@@ -3186,6 +3433,34 @@ class DriveBrowser:
             self.file_count_width = max(getattr(self, 'file_count_width', 6), len(str(count)) + 1)
             self.metadata_widths = (max(self.metadata_widths[0], len(row['size']) + 1),
                                     max(self.metadata_widths[1], len(row['dups']) + 3))
+
+    @staticmethod
+    def directory_is_empty(path):
+        try:
+            with os.scandir(get_real_path(path)) as children:
+                return next(children, None) is None
+        except OSError:
+            return False
+
+    def start_empty_directory_checks(self, paths):
+        # Capture row identities so late disk results cannot update a new listing.
+        rows = {row['node'].id: row for row in self.directory_size_rows.values()}
+
+        async def check():
+            for path in paths:
+                await self.wait_cursor_idle()
+                empty = await background_call(self.directory_is_empty, path)
+                row = rows.get(path)
+                key = normalize_bookmark_path(path).rstrip('/')
+                if row is None or self.directory_size_rows.get(key) is not row:
+                    continue
+                row['listing_empty'] = empty
+                row['size'] = self.directory_size_label(row, key)
+                if empty and 'scan_color' not in row:
+                    row.setdefault('scan_symbol', '·')
+                self.app.invalidate()
+
+        self.directory_empty_task = self.app.create_background_task(check())
 
     def start_directory_counts(self):
         if (not self.directory_count_pending or
@@ -3241,6 +3516,10 @@ class DriveBrowser:
         if row['name'] == '..':
             return row['label'][0]
         node = row['node']
+        if row.get('disk_missing'):
+            row['indicator'] = 'red'
+            row.pop('scan_color', None)
+            return '!'
         if self.is_trashed(node.id) and node.info.get('status') == 'new':
             row['indicator'] = 'orange'
             row.pop('scan_color', None)
@@ -3279,7 +3558,7 @@ class DriveBrowser:
             row.pop('scan_color', None)
             if row.get('listing_empty', False):
                 row['scan_symbol'] = '·'
-            if row['name'] != '..':
+            if self.scanners and row['name'] != '..':
                 targets[normalize_bookmark_path(row['node'].id).rstrip('/')] = row
         masks = dict.fromkeys(targets, 0)
         states = list(SCAN_STATES)
@@ -3500,6 +3779,7 @@ class DriveBrowser:
 
     def _show_info(self, directory=False, preview_node=None):
         self.quickview_duplicate_rows = None
+        self.file_preview_range = None
         self.preview_bookmark_path = None
         self.stop_video()
         self.video_epoch += 1
@@ -3553,6 +3833,19 @@ class DriveBrowser:
         row = self.rows[self.selected] if self.rows else None
         node = preview_node if preview_node is not None else (self.vfs.get_cwd() if directory else row['node'])
         self.preview_bookmark_path = normalize_bookmark_path(node.id)
+        suffix = os.path.splitext(node.name)[1].lower()
+        defaults = self.navigation_store.get('ui', 'preview_formats')
+        if not isinstance(defaults, dict):
+            defaults = {ext: 'string' for ext in ('.txt', '.md', '.py', '.rs', '.c', '.h', '.cpp', '.json', '.toml', '.yaml', '.yml', '.sh', '.csv', '.xml', '.html', '.css', '.js', '.ts', '.log', '.ini', '.conf')}
+            defaults.update({ext: 'image' for ext in IMAGE_SUFFIXES})
+            self.navigation_store.put('ui', 'preview_formats', defaults)
+        mode = getattr(self, 'preview_override', None) or defaults.get(suffix, 'hex')
+        if mode not in ('hex', 'string', 'image'):
+            mode = 'hex'
+        self.preview_override = None
+        self.file_preview_mode = mode
+        self.file_preview_node = node
+
         info = self.vfs.get_full_info(node)
         self.load_media_type(node, info)
         self.video_audio_only = node.info.get('media_type') == 'audio'
@@ -3584,7 +3877,7 @@ class DriveBrowser:
         if disk_space:
             lines.insert(2, disk_space)
         if not node.is_dir:
-            if os.path.splitext(node.name)[1].lower() in VIDEO_SUFFIXES | AUDIO_SUFFIXES:
+            if suffix in VIDEO_SUFFIXES | AUDIO_SUFFIXES and mode == defaults.get(suffix, 'hex'):
                 self.video_file_id = node.id
                 self.video_virtual_path = node.id
                 self.video_path = os.path.abspath(get_real_path(node.id))
@@ -3604,7 +3897,9 @@ class DriveBrowser:
                         pass
                     else:
                         self.app.create_background_task(self.load_video_poster(self.video_path, self.video_epoch))
-            if self.image_previews and os.path.splitext(node.name)[1].lower() in IMAGE_SUFFIXES:
+            if mode == 'image' and suffix not in IMAGE_SUFFIXES:
+                lines.extend(['', 'Image preview unavailable for this format'])
+            if self.image_previews and mode == 'image' and suffix in IMAGE_SUFFIXES:
                 self.action_history.add('view image', node.id, coalesce=True)
                 self.image_preview_node = node
                 size = self.app.output.get_size()
@@ -3632,6 +3927,22 @@ class DriveBrowser:
                     self.info_lexer.image_lines[len(lines)] = fragments
                     lines.append(''.join(text for _, text in fragments))
                 lines.append('')
+            if mode in ('hex', 'string'):
+                height = 1 if self.video_path else max(1, min(30, self.app.output.get_size().rows - 18))
+                render = self.info.window.render_info
+                width = max(1, render.window_width - 1) if render else 36
+                size = self.app.output.get_size()
+                self.image_preview_geometry = (size.columns, size.rows, render.window_width if render else 37)
+                self.file_preview_width, self.file_preview_height = width, height
+                self.file_preview_offset = getattr(self, 'preview_offset_override', 0)
+                self.preview_offset_override = 0
+                self.file_preview_history = []
+                preview, self.file_preview_next = file_content_preview(
+                    get_real_path(node.id), mode, width, height,
+                    offset=self.file_preview_offset, with_offset=True)
+                lines.append('')
+                self.file_preview_range = (len(lines), len(lines) + height)
+                lines.extend(preview + [''] * (height - len(preview)))
             self.info_lexer.hash_lines.add(len(lines))
             hashes = node.info.get('hashinfo') or ''
             self.quickview_duplicate_node = node.id
@@ -3662,6 +3973,8 @@ class DriveBrowser:
             boundary = next(index for index, line in enumerate(lines) if line.startswith('Modified:')) + 1
             self.video_metadata.text = '\n'.join(safe_text(line) for line in lines[:boundary])
             lines = lines[boundary:]
+            if self.file_preview_range is not None:
+                self.file_preview_range = tuple(index - boundary for index in self.file_preview_range)
             self.info_lexer.hash_lines = {index - boundary for index in self.info_lexer.hash_lines if index >= boundary}
             self.info_paths = {index - boundary: path for index, path in self.info_paths.items()
                                if index >= boundary}
@@ -3828,6 +4141,39 @@ class DriveBrowser:
             self.app.layout.focus(self.control)
     # FINISH BOOKMARK FOR DRIVE BROWSER ]
     # OPEN DUPLICATE FOR DRIVE BROWSER [
+    def page_file_preview(self, step):
+        """Replace only the file page; metadata/duplicates and viewport stay put."""
+        if getattr(self, 'file_preview_range', None) is None:
+            return
+        current = self.file_preview_offset
+        target = self.file_preview_next if step > 0 else (
+            self.file_preview_history[-1] if self.file_preview_history else 0)
+        if target == current:
+            return
+        rows, next_offset = file_content_preview(
+            get_real_path(self.file_preview_node.id), self.file_preview_mode,
+            self.file_preview_width, self.file_preview_height,
+            offset=target, with_offset=True)
+        if not rows:
+            return  # Keep the last visible page at EOF.
+        if step > 0:
+            self.file_preview_history.append(current)
+        elif self.file_preview_history:
+            self.file_preview_history.pop()
+        self.file_preview_offset, self.file_preview_next = target, next_offset
+        start, end = self.file_preview_range
+        lines = self.info.text.split('\n')
+        lines[start:end] = rows + [''] * (end - start - len(rows))
+        document = self.info.buffer.document
+        cursor_row, cursor_col = document.cursor_position_row, document.cursor_position_col
+        scroll = self.info.window.vertical_scroll
+        self.info.text = '\n'.join(lines)
+        self.info.buffer.cursor_position = self.info.buffer.document.translate_row_col_to_index(
+            cursor_row, min(cursor_col, len(lines[cursor_row])))
+        self.info.window.vertical_scroll = scroll
+        self.app.layout.focus(self.info)
+        self.app.invalidate()
+
     def move_info_duplicate(self, step):
         """Navigate cached duplicate rows, skipping Quick View metadata."""
         lines = sorted(self.info_paths)
@@ -3880,7 +4226,7 @@ class DriveBrowser:
             self.push(HelpView(self, 'File manager help', main_help(self.display_mode)))
 
     def function_keys(self):
-        labels = {1: 'Help', 3: 'Scan', 4: 'Status', 5: 'Refresh', 6: 'Stats', 7: 'Paths', 10: 'Quit'}
+        labels = {1: 'Help', 3: 'View', 4: 'Status', 5: 'Refresh', 6: 'Stats', 7: 'Paths', 10: 'Quit'}
         width = self.app.output.get_size().columns
         result = []
         for index, (number, label) in enumerate(labels.items()):
@@ -3897,7 +4243,8 @@ class DriveBrowser:
         if not isinstance(screen, (ScanStatisticsView, StatusView)):
             self.stop_video()
         self.screen_stack.append((screen, self.app.layout))
-        self.app.layout = Layout(self.popup_layout(screen.container), focused_element=screen.focus)
+        container = screen.container if getattr(screen, 'overlay', False) else self.popup_layout(screen.container)
+        self.app.layout = Layout(container, focused_element=screen.focus)
         self.app.layout.update_parents_relations()
         screen.start()
         self.app.invalidate()
@@ -3941,6 +4288,52 @@ class DriveBrowser:
             finally:
                 self.action_history.close_writer()
         self.app.create_background_task(lifetime())
+
+    def swap_panels(self):
+        self.panel_split.children.reverse()
+        self.app.invalidate()
+
+    def cycle_file_preview(self):
+        node = getattr(self, 'file_preview_node', None)
+        if node is None or node.is_dir or (self.app.layout.has_focus(self.control) and node.id != self.selected_path()):
+            if self.rows and self.rows[self.selected]['name'] != '..':
+                self.show_info()
+            return
+        modes = ('hex', 'string', 'image')
+        self.preview_override = modes[(modes.index(self.file_preview_mode) + 1) % len(modes)]
+        self.show_info(preview_node=node)
+
+    def start_disk_monitor(self):
+        async def monitor():
+            while True:
+                paths = {row['node'].id for row in self.rows if row['name'] != '..'}
+                paths.update(self.info_paths.values())
+                if self.quickview_duplicate_rows:
+                    for group in self.quickview_duplicate_rows:
+                        paths.update(path for path, _ in group)
+                states = await background_call(lambda: {path: os.path.exists(get_real_path(path)) for path in paths})
+                for row in self.rows:
+                    path = row['node'].id
+                    if path in states:
+                        was_missing = row.get('disk_missing', False)
+                        row['disk_missing'] = not states[path]
+                        if was_missing and states[path]:
+                            row['indicator'] = 'orange' if row['node'].info.get('status') == 'new' else 'green'
+                        row['problem_file'] = not row['node'].is_dir and not states[path]
+                        if not states[path]:
+                            row['indicator'] = 'red'
+                            row.pop('scan_color', None)
+                for index, path in self.info_paths.items():
+                    if path in states:
+                        self.info_lexer.colors[index] = 'green' if states[path] else 'red'
+                if self.quickview_duplicate_rows:
+                    for group in self.quickview_duplicate_rows:
+                        for path, state in group:
+                            if path in states:
+                                state['exists'] = states[path]
+                self.app.invalidate()
+                await asyncio.sleep(1)
+        self.app.create_background_task(monitor())
 
     def start_conversions(self):
         async def tick():
@@ -4295,12 +4688,13 @@ def main_help(display_mode):
         '[red]D[/red] Deleted',
         '', '[bold]Shortcuts[/bold]',
         '[#ff8800]x[/#ff8800]: Toggle prefixed / original filesystem paths (all screens)',
+        '[#ff8800]z[/#ff8800]: Sort files: name → size → dups → dups-size → size-dups; numeric descending, directories first',
         '[#ff8800]Ctrl+S[/#ff8800] (Files): Quick filename prefix search; type to select, Ctrl+S/Down next, Up previous, Enter open best match · Esc finish',
-        '[#ff8800]F7[/#ff8800]: View loaded config drive mappings (aliases, source prefixes, local paths, disabled roots)',
+        '[#ff8800]F7[/#ff8800]: View drive paths and fragment move/total file counts and sizes',
         '[#ff8800]b / j[/#ff8800]: Toggle selected file/directory bookmark / editable bookmarks (all screens)',
         '[#ff8800]Ctrl+O[/#ff8800]: Open selected file/directory with the system default app',
         '[#ff8800]f[/#ff8800] (Files or Quick View focus): Toggle real-path filtered/all duplicates; shown/total excludes selected path, all mode retains its aliases',
-        'Quick View duplicates: click a row or Tab to info; Up/Down select duplicate rows, PageUp/PageDown move ten, Home/End select first/last; Right/Enter or double-click jumps to the duplicate, Left returns to Files. Without duplicates, text scrolls normally.',
+        'Quick View duplicates: click a row or Tab to info; Up/Down select duplicate rows, PageUp/PageDown move ten duplicates, Home/End select first/last; Shift+PageUp/PageDown move the hex/string file offset; Right/Enter or double-click jumps to the duplicate, Left returns to Files. Without duplicates, text scrolls normally.',
         '[#ff8800]F1 / h[/#ff8800]: Open help from Files; close when help is focused',
         '[#ff8800]Esc[/#ff8800] (in help): Leave search, then close help',
         '[#ff8800]Enter[/#ff8800]: Open directory or view file info / ASCII image preview',
@@ -4309,7 +4703,8 @@ def main_help(display_mode):
         '[#ff8800]X[/#ff8800]: Toggle blacklist bypass',
         '[#ff8800]L[/#ff8800]: Open directory blacklist',
         '[#ff8800]Ctrl+B[/#ff8800]: Show/hide blacklisted entries in Files (independent of X)',
-        '[#ff8800]Ctrl+U[/#ff8800]: Show/hide not-found files; red names in graphics mode',
+        '[#ff8800]Ctrl+U[/#ff8800]: Swap Files and Quick View panels',
+        '[#ff8800]Ctrl+N[/#ff8800]: Show/hide not-found files',
         '[#ff8800]v[/#ff8800]: Cycle all / media (images, videos, audio) / image / videos',
         '[#ff8800].[/#ff8800]: Toggle dotfiles and hidden directories (shown by default)',
         '[#ff8800]g[/#ff8800]: Toggle thumbnail grid; G page-priority generation order; k/K clear directory/all thumbnail caches; +/- display height (minimum 1 line), cache 128/256 pixels',
@@ -4327,7 +4722,8 @@ def main_help(display_mode):
         '[#ff8800]t[/#ff8800]: Cycle MC Default, MC Blue, Textual Dark and White themes',
         '[#ff8800]n[/#ff8800]: Cycle circles, colored names and monochrome display',
         '[#ff8800]Space / Insert / * / -[/#ff8800]: Toggle file/folder / toggle and down / invert items / clear marks',
-        '[#ff8800]F3 / s[/#ff8800]: Open/hide scan view; finished scans restart at current directory/marked items',
+        '[#ff8800]s[/#ff8800]: Open/hide scan view',
+        '[#ff8800]F3[/#ff8800]: Cycle hex/string/image preview; reopening uses format default',
         '[#ff8800]Ctrl+P / Ctrl+K[/#ff8800]: Pause/resume background scan / stop and save scan',
         '[#ff8800]F6[/#ff8800]: Scan statistics table; v switches current/total display',
         '[#ff8800]Ctrl+E / Q[/#ff8800]: Video conversion editor / persistent conversion queue',
@@ -4351,7 +4747,7 @@ def main_help(display_mode):
         'In Trash, h opens quick help with highlighted keys. Insert marks/unmarks archive rows and moves down; - deselects all.',
         'Delete permanently removes marked archive entries (or the cursor entry); Ctrl+Delete clears all D entries including hidden results. Disk files and active duplicates remain untouched.',
         '', '[bold]Removal queue[/bold]',
-        '[#ff8800]Delete[/#ff8800]: Queue selected file for removal',
+        '[#ff8800]Delete[/#ff8800]: Confirm selected items: remove file now and/or remove from db; uncheck now to queue for Apply',
         '[#ff8800]Shift+Delete[/#ff8800]: Queue file and all duplicates for removal',
         '[#ff8800]a[/#ff8800]: Open Actions to review operations',
         'In Actions: [#ff8800]x[/#ff8800] clears the queue; [#ff8800]e[/#ff8800] exports actions/action*.sh',
@@ -4367,7 +4763,7 @@ def main_help(display_mode):
 # DESCRIBE FILE MANAGER SHORTCUTS AND CURRENT MODE LEGEND ]
 # DOCUMENT LIVE SCANNER CONTROLS AND STATUS SYMBOLS [
 SCANNER_HELP = [
-    '[#ff8800]F3[/#ff8800]: Hide scan view; background scanning continues (same as s)',
+    '[#ff8800]s[/#ff8800]: Hide scan view; background scanning continues',
     '[#ff8800]F1[/#ff8800]: Open or close context help',
     '[#ff8800]F10[/#ff8800]: Quit the app from any view',
     'Shift+Left / Right: pan one symbol; Shift+Home / End or Shift+PageUp / PageDown: filename beginning / end',
@@ -5193,32 +5589,50 @@ class BookmarksView(PTScreen):
     # CHOOSE BOOKMARKS VIEW ]
 # EDIT BOOKMARK TARGETS AND PREVIEW SELECTED FILES ]
 class RemoveDBConfirmView(PTScreen):
-    def __init__(self, browser, paths):
+    # The backdrop already owns its notification/status/function-key rows.
+    overlay = True
+
+    def __init__(self, browser, paths, disk=False):
         from prompt_toolkit.layout.containers import HorizontalAlign, WindowAlign
         super().__init__(browser)
         self.paths = tuple(paths)
         self.question = f'Remove {len(self.paths)} items from db?'
+        self.disk = disk
+        self.remove_now = Checkbox('Remove file now', checked=True)
+        self.remove_db = Checkbox('Remove from db', checked=True)
+        for checkbox in (self.remove_now, self.remove_db):
+            checkbox.show_scrollbar = False
         cancel = Button('Cancel', handler=self.close)
         remove = Button('Remove', handler=self.confirm)
         self.focus = remove
         self.bind(['escape', 'n'], self.close)
         self.bind(['y'], self.confirm)
-        self.bind(['left', 'right', 'tab', 's-tab'], lambda: browser.app.layout.focus(
-            cancel if browser.app.layout.has_focus(remove) else remove), eager=True)
+        controls = [remove, cancel, self.remove_now, self.remove_db] if disk else [remove, cancel]
+        def navigate(step):
+            current = next((i for i, control in enumerate(controls) if browser.app.layout.has_focus(control)), 0)
+            browser.app.layout.focus(controls[(current + step) % len(controls)])
+        self.bind(['right', 'tab', 'down'], lambda: navigate(1), eager=True)
+        self.bind(['left', 's-tab', 'up'], lambda: navigate(-1), eager=True)
+        if disk:
+            self.question = f'Remove {len(self.paths)} items?'
+        options = [self.remove_now, Window(FormattedTextControl('Off: add to apply list'), height=1), self.remove_db] if disk else []
         dialog = Frame(Box(HSplit([
+            *options,
             Window(FormattedTextControl(self.question), height=1, width=30, align=WindowAlign.CENTER),
             Window(height=1),
             VSplit([remove, cancel], align=HorizontalAlign.CENTER, height=1, width=30),
         ], width=30), padding=1, width=32), style='fg:#ffffff bg:#cc0000', key_bindings=self.keys,
-            modal=True, width=34, height=7)
+            modal=True, width=34, height=10 if disk else 7)
         self.container = FloatContainer(browser.app.layout.container, floats=[
-            Float(content=dialog, width=34, height=7)])
+            Float(content=dialog, width=34, height=10 if disk else 7)])
 
     def confirm(self):
         if not self.browser.screen_stack or self.browser.screen_stack[-1][0] is not self:
             return
         self.close()
-        self.browser.trash_paths(self.paths)
+        self.browser.trash_paths(self.paths, disk=self.disk,
+                                 immediate=self.remove_now.checked,
+                                 remove_db=self.remove_db.checked if self.disk else True)
 
 
 class FilenameSearchView(PTScreen):
@@ -5292,18 +5706,25 @@ class FilenameSearchView(PTScreen):
 
 
 class DriveMappingsView(PTScreen):
-    """Inspect effective loaded drive mappings without reloading configuration."""
+    """Drive paths with asynchronously loaded fragment move/total statistics."""
     def __init__(self, browser):
         super().__init__(browser)
-        self.lines = [[('class:header', 'Alias · source prefix → local path · state')]]
+        self.lines = [[('class:header', 'Alias · source prefix → local path')]]
         def path_fragment(path):
             return ('class:green class:literal' if path != '0' and os.path.exists(path)
                     else 'class:red class:literal', path)
         def mapping_row(alias, source, local):
             return [('ansicyan bold class:literal', alias),
                     ('', ' · '), path_fragment(source) if source != '—' else ('', source), ('', ' → '),
-                    path_fragment(local),
-                    ('', ' · disabled' if local == '0' else ' · enabled')]
+                    path_fragment(local)]
+        self.task = None
+        self.closed = False
+        self.fragment_settings = None
+        self.fragment_routes = {}
+        db = browser.vfs.db
+        if isinstance(db, SQLiteDBAdapter) and db.db_path != ':memory:':
+            self.fragment_settings = {'db_path': db.db_path}
+            self.fragment_routes = dict(getattr(db, 'fragments_config', {}))
         represented = set()
         for source, mapping in sorted(prefixes.items()):
             alias, local = mapping['alias'], mapping['local']
@@ -5313,15 +5734,22 @@ class DriveMappingsView(PTScreen):
             if alias not in represented:
                 self.lines.append(mapping_row(alias, '—', local))
         for source in sorted(disabled_prefixes):
-            self.lines.append([('class:red class:literal', f'Disabled source prefix: {source}')])
-        if len(self.lines) == 1:
-            self.lines.append([('', 'No drive mappings loaded from config.sh.')])
-        self.lines += [[('', '')],
-                       [('ansicyan bold class:literal', '@:'), ('', ' relative paths / current directory → '), path_fragment(browser.startup_path)],
+            self.lines.append([('class:red class:literal', source), ('', ' → 0')])
+        self.lines += [[('', '')], [('class:header', 'Namespaces')],
+                       [('ansicyan bold class:literal', '@:'), ('', ' → '), path_fragment(browser.startup_path)],
                        [('ansicyan bold class:literal', '~0:/'), ('', ' → '),
-                        path_fragment(os.path.expanduser("~")), ('', ' · home directory')],
-                       [('ansicyan bold class:literal', ':/'), ('', ' → '), path_fragment('/'), ('', ' · global filesystem root')],
-                       [('', 'Read-only loaded configuration. Edit config.sh and restart to change mappings.')]]
+                        path_fragment(os.path.expanduser("~"))],
+                       [('ansicyan bold class:literal', ':/'), ('', ' → '), path_fragment('/')],
+                       ]
+        self.fragment_start = len(self.lines)
+        if self.fragment_settings is not None:
+            self.lines += [[('', '')], [('class:header',
+                'Fragments · path : files-to-move/files, bytes-to-move/bytes')]]
+            self.fragment_start = len(self.lines)
+            paths = {'/': db.db_path, **db.fragment_routes(), **self.fragment_routes}
+            self.lines += [[('', '')]] + [
+                [('ansicyan bold class:literal', path), ('', ' : ?/?, ?/?')]
+                for path in sorted(paths)]
         self.table = RowsControl(lambda: self.lines, cache=True)
         self.horizontal = HorizontalBar(self.table)
         self.focus = self.table
@@ -5331,8 +5759,36 @@ class DriveMappingsView(PTScreen):
         self.container = Frame(HSplit([
             Window(self.table, right_margins=[ScrollbarMargin()], wrap_lines=False),
             Window(self.horizontal, height=1),
-            Window(FormattedTextControl('F7 / Esc: close · read-only drive mappings'), height=1),
-        ]), title='Config · MAP DRIVES', key_bindings=self.keys)
+            Window(FormattedTextControl('F7 / Esc: close'), height=1),
+        ]), title='Drives', key_bindings=self.keys)
+
+    def start(self):
+        if self.fragment_settings is not None:
+            self.task = self.browser.app.create_background_task(self.load_fragment_stats())
+
+    async def load_fragment_stats(self):
+        from vfs.mounts import fragment_statistics
+        try:
+            report = await background_call(fragment_statistics, self.fragment_settings, self.fragment_routes)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if not self.closed:
+                self.browser.show_notification(str(exc), error=True)
+            return
+        if self.closed:
+            return
+        rows = []
+        for path, values in sorted(report.items()):
+            counts = f"{values['files_to_move']}/{values['files']}"
+            sizes = f"{scan_size(values['bytes_to_move'])}/{scan_size(values['bytes'])}"
+            rows.append([('ansicyan bold class:literal', path), ('', f' : {counts}, {sizes}')])
+        self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows
+        self.invalidate()
+
+    def close(self):
+        self.closed = True
+        if self.task is not None:
+            self.task.cancel()
+        super().close()
 
 
 class TrashHelpView(PTScreen):
@@ -6940,7 +7396,7 @@ class ScannerView(PTScreen):
             field.window.style = lambda field=field: ('class:text-area class:scan-input' +
                 (' class:scan-input-focused' if has_focus(field)() else ''))
         self.focus = self.grid
-        self.bind(['escape', 's', 'f3'], self.close, eager=True)
+        self.bind(['escape', 's'], self.close, eager=True)
         self.bind(['h'], lambda: browser.push(HelpView(browser, 'Drive map help', SCANNER_HELP)), eager=True)
         self.bind(['tab'], lambda: browser.app.layout.focus_next())
         self.bind(['s-tab'], lambda: browser.app.layout.focus_previous())
@@ -7897,7 +8353,27 @@ def main():
                 parser.error(str(error))
         print(json.dumps(result, indent=2, sort_keys=True))
         return
-    fs = load_vfs(args)
+    instance_lock = None
+    if args.cache == 'sqlite':
+        from vfs.instance_lock import DatabaseInstanceLock, DatabaseLocked
+        try:
+            try:
+                instance_lock = DatabaseInstanceLock(args.db_path)
+            except DatabaseLocked:
+                if not sys.stdin.isatty():
+                    raise
+                instance_lock = DatabaseLockWaitView(args.db_path).app.run()
+                if instance_lock is None:
+                    return
+        except (OSError, RuntimeError) as error:
+            parser.error(str(error))
+    try:
+        fs = load_vfs(args)
+    except BaseException:
+        if instance_lock:
+            instance_lock.close()
+        raise
+    fs.instance_lock = instance_lock
     try:
         if args.export_livelog:
             from vfs.export import export_livelog
@@ -7910,7 +8386,11 @@ def main():
         browser.run()
     finally:
         if args.cache == 'sqlite':
-            shutdown_step('Closing SQLite database', fs.db.conn.close)
+            try:
+                shutdown_step('Closing SQLite database', fs.db.conn.close)
+            finally:
+                if instance_lock:
+                    instance_lock.close()
 # START THE APPLICATION WORKFLOW ]
 # RUN DRIVE-TUI ENTRY POINT [
 if __name__ == '__main__':

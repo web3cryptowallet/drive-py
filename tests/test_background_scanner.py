@@ -17,7 +17,7 @@ spec.loader.exec_module(tui)
 
 
 class BackgroundScannerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_f3_and_s_open_and_hide_scanner(self):
+    async def test_s_opens_and_hides_scanner(self):
         with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
             browser = tui.DriveBrowser(VirtualFS({'files': {}}), path=directory,
                                        input=pipe, output=DummyOutput())
@@ -25,8 +25,8 @@ class BackgroundScannerTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.sleep(.05)
                 with patch.object(tui.ScannerView, 'start'):
-                    for open_key, close_key in (('\x1bOR', '\x1bOR'), ('s', '\x1bOR'), ('\x1bOR', 's')):
-                        pipe.send_text(open_key)  # SS3 R = F3
+                    for open_key, close_key in (('s', 's'),):
+                        pipe.send_text(open_key)
                         await asyncio.sleep(.05)
                         scanner = browser.screen_stack[-1][0]
                         self.assertIsInstance(scanner, tui.ScannerView)

@@ -124,11 +124,11 @@ def get_real_path(path):
 # RESOLVE ALIASES TO LOCAL PATHS ]
 # READ LOCAL FILE METADATA [
 
-def get_stat_info(dup):
+def get_stat_info(dup, *, entry=None):
     try:
-        p = get_real_path(dup)
-        symlink = os.path.islink(p)
-        st = os.stat(p)
+        p = entry.path if entry is not None else get_real_path(dup)
+        symlink = entry.is_symlink() if entry is not None else os.path.islink(p)
+        st = entry.stat() if entry is not None else os.stat(p)
         return {
             "exists": True,
             "is_symlink": symlink,
@@ -141,7 +141,7 @@ def get_stat_info(dup):
     except OSError:
         return {
             "exists": False,
-            "is_symlink": os.path.islink(p),
+            "is_symlink": entry.is_symlink() if entry is not None else os.path.islink(p),
         }
 
 # READ LOCAL FILE METADATA ]

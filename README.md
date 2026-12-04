@@ -24,11 +24,22 @@ Multithreaded disk file comparison tool for verification and MD5 checksum report
 
 From the project directory, run `./run.sh` to open the terminal file browser.
 
-**F1** opens context Help; **F3** opens/hides Scan (same as `s`); **F10** quits. The bottom shortcut bar shows assigned function keys and hides
+Folder navigation batches catalog lookups and duplicate counts, reusing metadata
+from the directory listing. Empty-folder checks update in the background during
+interactive navigation. See [navigation performance](FEATURE-realtime-drive-scanner.md).
+
+**F1** opens context Help; **F3** cycles hex/string/image preview (`s` opens/hides Scan); **F10** quits. The bottom shortcut bar shows assigned function keys and hides
 while the scan status line is shown. See [function keys](FEATURE-function-keys.md).
 
-F7 opens configured drive/path mappings; Esc or F7 closes. `o` toggles
-one/all expansion depth. See [mapping controls](FEATURE-drive-mappings.md).
+**z** cycles file sorting: name → size → dups → dups-size → size-dups.
+Numeric fields sort highest first; combined modes use primary/secondary keys.
+The title shows the active mode. See [file sorting](FEATURE-file-sort.md).
+
+F7 shows drive paths, with fragment statistics at the bottom:
+`path : files-to-move/files, bytes-to-move/bytes` (MB, GB, etc.). Statistics use
+the same report as `./run.sh --map-fragments --fragment-stats` and load in the
+background. Esc or F7 closes. `o` toggles one/all expansion depth.
+See [mapping controls](FEATURE-drive-mappings.md).
 
 Ctrl+D resets scan information for selected files still on disk; they remain
 orange until rescanned with `s`. SQLite cleanup avoids decoding unrelated saved
@@ -275,4 +286,19 @@ TLjkoQfnu7aRRbVRkEYN1vZPzW7ntuM4tn
 - [bitchatX21](https://github.com/goldenwebb/bitchatX21) a better version of Bitchat for iOS
 
 *AI Assisted*
+File controls: Enter opens the format default preview (hex for unknown files,
+string for common text types, image for supported images); defaults are stored
+in the database. F3 cycles preview modes and reopening resets the default. Hex includes ASCII on
+the right and fits bytes per row to pane width. Shift+PageUp/Shift+PageDown page forward/backward through file offsets within
+the fixed hex/string preview frame, from Files or Info focus. ASCII has no added pipe separators.
+Delete confirms marked items with checked **Remove file now** / **Remove from db**
+options. Uncheck the first to queue for Actions/Apply. Ctrl+D remains database-only.
+Ctrl+U swaps panels; Ctrl+N toggles missing files. Files and duplicate presence
+colors update periodically after external deletions. SQLite instances hold a
+`.lock` sidecar OS lock. A red lock and green/red process circle appear only
+when **another instance** holds it, on a waiting screen before the database opens.
+Click for database, lock-file, other PID and lock-state details. Startup continues
+when released; q/F10 cancels. This instance's own lock is hidden.
+See [file controls and lock details](FEATURE-file-controls.md).
+
 *AI-Independet code. Created through human work*

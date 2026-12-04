@@ -35,8 +35,8 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(view, tui.DriveMappingsView)
                 text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
                 self.assertIn('disk · /source → ' + directory, text)
-                self.assertIn('offline · — → 0 · disabled', text)
-                self.assertIn('Disabled source prefix: /disabled', text)
+                self.assertIn('offline · — → 0', text)
+                self.assertIn('/disabled → 0', text)
                 self.assertIn(browser.startup_path, text)
                 self.assertIn('~0:/ → ' + os.path.expanduser('~'), text)
                 self.assertIn(':/ → /', text)
@@ -59,7 +59,10 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
             browser = tui.DriveBrowser(VirtualFS({'files': {}}), path=directory,
                                        input=DummyInput(), output=DummyOutput())
             view = tui.DriveMappingsView(browser)
-            self.assertTrue(any('No drive mappings' in value for row in view.lines for _, value in row))
+            text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+            self.assertIn('@: → ' + browser.startup_path, text)
+            self.assertIn('~0:/ → ' + os.path.expanduser('~'), text)
+            self.assertNotIn('No drive mappings', text)
 
     def test_home_namespace_storage_and_resolution(self):
         from vfs.paths import catalog_source_path, catalog_identity_path, get_real_path
@@ -116,3 +119,112 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(get_real_path(fs.pwd()), str(Path(directory).parent))
             top = fs.list_nodes(fs.db.get_root())
             self.assertNotIn('tmp', [node.name for node in top])
+
+    async def test_f7_sql_map_survives_config_removal_and_is_read_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / 'mounted'
+            local.mkdir()
+            (local / 'photos').mkdir()
+            main = str(root / 'main.sqlite')
+            disk = str(root / 'disk.sqlite')
+            photos = str(root / 'photos.sqlite')
+            offline = str(root / 'offline.sqlite')
+            routes = {'/disk': disk, '/disk/photos': photos, '/offline': offline}
+            mappings = {'disk': str(local), 'offline': str(root / 'absent')}
+            with patch.dict(tui.aliases, mappings, clear=True), patch.dict(tui.prefixes, {}, clear=True):
+                fs = VirtualFS(None, 'sqlite', db_path=main, fragments=routes, refragment=True)
+                fs.db.conn.close()
+                # No fragments requested on reopen: only persisted SQL routes remain active.
+                fs = VirtualFS(None, 'sqlite', db_path=main)
+                try:
+                    with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                        browser = tui.DriveBrowser(fs, path=str(local), input=DummyInput(), output=DummyOutput())
+                    fs.db.add_scanned_file('/disk/placed', 'md5:placed', 1_000_000_000)
+                    fs.db.stores[''].add_scanned_file('/disk/pending', 'md5:pending', 2_000_000_000)
+                    fs.db.stores[''].add_scanned_file('/disk/photos/old', 'md5:old', 3_000_000)
+                    changes = fs.db.conn.total_changes
+                    with patch.object(fs.db, 'get_children', side_effect=AssertionError('F7 migrated a directory')), \
+                            patch.object(tui.os.path, 'ismount', side_effect=lambda path: path == str(local)):
+                        view = tui.DriveMappingsView(browser)
+                        await view.load_fragment_stats()
+                    text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+                    stats = [''.join(value for _, value in row) for row in view.lines[view.fragment_start + 1:]]
+                    self.assertEqual(stats, ['/ : 0/0, 0.0 B/0.0 B',
+                                             '/disk : 1/2, 2.0 GB/3.0 GB',
+                                             '/disk/photos : 1/1, 3.0 MB/3.0 MB',
+                                             '/offline : 0/0, 0.0 B/0.0 B'])
+                    self.assertLess(text.index(':/ → /'), text.index('/disk :'))
+                    self.assertIn('Alias · source prefix → local path', text)
+                    self.assertIn('Namespaces', text)
+                    self.assertIn('Fragments · path : files-to-move/files, bytes-to-move/bytes', text)
+                    for prose in ('SQLite drive map', 'Split routing', '-refragment', ' · active', ' · mounted'):
+                        self.assertNotIn(prose, text)
+                    from vfs.mounts import fragment_statistics
+                    report = fragment_statistics({'db_path': main}, {})
+                    self.assertEqual(report['/disk']['files_to_move'], 1)
+                    self.assertEqual(report['/disk']['bytes'], 3_000_000_000)
+                    self.assertEqual(fs.db.conn.total_changes, changes)
+                    self.assertEqual(fs.db.fragment_routes(), routes)
+                    # The map used by writes is the same map shown by F7.
+                    fs.db.add_scanned_file('/disk/photos/new', 'md5:new', 3)
+                    self.assertTrue(fs.db.stores['/disk/photos'].get_hash_dups('md5:new:3'))
+                    self.assertFalse(fs.db.stores['/disk'].get_hash_dups('md5:new:3'))
+                    self.assertTrue(fs.db.stores[''].get_hash_dups('md5:pending:2000000000'))
+                finally:
+                    fs.db.conn.close()
+
+    async def test_f7_includes_unactivated_planned_stats_without_creating_fragments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main, proposed = str(root / 'main.sqlite'), str(root / 'proposed.sqlite')
+            fs = VirtualFS(None, 'sqlite', db_path=main, fragments={'/proposed': proposed})
+            try:
+                with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                    browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
+                view = tui.DriveMappingsView(browser)
+                await view.load_fragment_stats()
+                text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+                self.assertIn('/proposed : 0/0, 0.0 B/0.0 B', text)
+                self.assertNotIn('-refragment', text)
+                self.assertNotIn(proposed, text)
+                self.assertFalse(Path(proposed).exists())
+                self.assertEqual(fs.db.fragment_routes(), {})
+            finally:
+                fs.db.conn.close()
+
+    async def test_f7_loads_fragment_stats_in_background_from_real_key_input(self):
+        with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
+            root = Path(directory)
+            fragment = root / 'planned.sqlite'
+            fs = VirtualFS(None, 'sqlite', db_path=str(root / 'main.sqlite'),
+                           fragments={'/planned': str(fragment)})
+            try:
+                fs.db.add_scanned_file('/planned/file', 'md5:sample', 5_000_000)
+                with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                    browser = tui.DriveBrowser(fs, path=directory, input=pipe, output=DummyOutput())
+                app_task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+                try:
+                    await asyncio.sleep(.04)
+                    pipe.send_text('\x1b[18~')
+                    for _ in range(200):
+                        if browser.screen_stack:
+                            view = browser.screen_stack[-1][0]
+                            text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+                            if '/planned : 1/1, 5.0 MB/5.0 MB' in text:
+                                break
+                        await asyncio.sleep(.01)
+                    self.assertIn('/planned : 1/1, 5.0 MB/5.0 MB', text)
+                    self.assertFalse(fragment.exists())
+                    pipe.send_text('\x1b[18~')
+                    for _ in range(100):
+                        if not browser.screen_stack:
+                            break
+                        await asyncio.sleep(.01)
+                    self.assertFalse(browser.screen_stack)
+                    self.assertTrue(view.closed)
+                finally:
+                    browser.app.exit()
+                    await asyncio.wait_for(app_task, 3)
+            finally:
+                fs.db.conn.close()

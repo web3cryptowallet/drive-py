@@ -87,6 +87,13 @@ remain in the launch working directory. `run.sh` first changes to the project
 directory. Configured local drive mounts translate to VFS aliases. Invalid or
 non-directory paths produce a command-line error. `-d` selects log input.
 
+Press **z** in the main browser to cycle sorting: **name → size → dups →
+dups-size → size-dups**. Name ascends; numeric values descend. Combined modes
+use the first field as primary and the second as tie-breaker, then filename.
+Directories stay alphabetical before files; expanded subtrees and selection
+stay together. The title shows `z:<mode>`. The mode lasts for the session and
+sort changes reuse loaded metadata. See [file sorting](FEATURE-file-sort.md).
+
 Filename scrolling works in the main table, graphics labels, Bookmarks, Actions,
 scanner details, action history and path-command lists:
 
@@ -94,7 +101,7 @@ scanner details, action history and path-command lists:
 | --- | --- |
 | **Shift+Left / Shift+Right** | Move the filename viewport one symbol |
 | **Shift+Home / Shift+End** | Reveal the beginning / end |
-| **Shift+PageUp / Shift+PageDown** | Same beginning / end actions |
+| **Shift+PageUp / Shift+PageDown** | Page file offsets in open hex/string Quick View from Files/Info; otherwise reveal filename beginning / end |
 
 Click or drag the horizontal scrollbar's rectangular thumb to pan. It uses the
 same track/thumb colors as the vertical scrollbar. The scroll limit follows the
@@ -479,7 +486,7 @@ entries in Files without changing scan exclusions.
 table, leaving disk contents untouched. **d** opens that archive. Active scans are
 stopped first, and trashed paths stay excluded from later scans so they are not
 immediately re-added. Restore/purge UI is deferred; metadata is retained.
-`Delete` / `Shift+Delete` still add filesystem-removal actions to the Actions queue.
+`Delete` opens the selection removal dialog (both options checked); uncheck Remove file now to queue for Apply. `Shift+Delete` queues descendants/duplicates.
 See [database trash](FEATURE-database-trash.md) for storage and validation details.
 
 Player **🔊 / 🔇** toggles sound without stopping playback. It also works before
@@ -492,7 +499,7 @@ on launch (SQLite/Redis). Expanded folders themselves remain session-only.
 
 In **g graphics mode**, files **not found on disk** have red filenames, including
 on selected and compact rows. Present unknown/untracked files keep normal colors.
-**Ctrl+U** shows/hides not-found files in both graphics and table listings. Directories remain visible for
+**Ctrl+N** shows/hides not-found files in both graphics and table listings. Directories remain visible for
 navigation; the filter starts shown, lasts for this session and does not change
 scan exclusions or delete anything.
 
@@ -618,7 +625,7 @@ missing/inaccessible files. Collapse and expand again to refresh status; cursor
 movement uses cached status. Green indicates presence, not checksum verification.
 
 Quick View duplicate navigation: Tab to Info, then Up/Down selects duplicates,
-PageUp/PageDown moves ten, Home/End selects first/last, Right/Enter jumps to the
+PageUp/PageDown moves ten duplicate entries, Home/End selects first/last, Right/Enter jumps to the
 file, and Left returns focus to Files. Without duplicates, vertical keys move
 through text.
 
@@ -694,7 +701,7 @@ missing/inaccessible files. Collapse and expand again to refresh status; cursor
 movement uses cached status. Green indicates presence, not checksum verification.
 
 Quick View duplicate navigation: Tab to Info, then Up/Down selects duplicates,
-PageUp/PageDown moves ten, Home/End selects first/last, Right/Enter jumps to the
+PageUp/PageDown moves ten duplicate entries, Home/End selects first/last, Right/Enter jumps to the
 file, and Left returns focus to Files. Without duplicates, vertical keys move
 through text.
 
@@ -768,12 +775,26 @@ from either Files or Info focus. Help omits ordinary arrow/PageUp/PageDown/
 Home/End shortcut entries while retaining their working navigation bindings.
 Shift filename-scrolling shortcuts remain listed.
 
-## Loaded drive mappings
+## Drive paths and fragment statistics
 
-Press **F7** in Files to view loaded config.sh MAP DRIVES aliases, source prefixes,
-local paths and disabled roots. The view is read-only and scrollable; **Esc/F7**
-closes it. ~: shows the startup directory. Edit config.sh and restart to apply
-changes. No disk availability checks or configuration reload occur on open.
+**F7** shows configured paths and built-in `@:`, `~0:/`, `:/` mappings, then
+fragment rows at the bottom:
+
+```text
+path : files-to-move/files, bytes-to-move/bytes
+/disk : 12/40, 1.2 GB/4.0 GB
+```
+
+The rows use the same read-only report as
+`./run.sh --map-fragments --fragment-stats`: saved SQL routes plus current startup
+config/auto proposals, including `/` for the main database. Bytes use B/KB/MB/GB/
+TB/PB. Counts refer to catalog records; move counts identify records in a different
+database from their planned destination. New unregistered destinations are included
+without creating/activating them. Statistics load in the background; `?/?` appears
+until ready. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
+No explanatory paragraphs, mount-state labels or database filenames are inserted
+into the table.
+Memory/Redis and in-memory SQLite show path mappings without file-backed stats.
 
 **F7** opens drive mappings; **o** toggles one/all expansion levels.
 
@@ -790,7 +811,7 @@ targets or failed disk probes omit it.
 Info metadata uses separate lines for **Size**, **Disk free** (when available),
 **Dirs**, and **Files**. Counts follow the visible Files list and update in place.
 
-Press **F7** in Files to inspect loaded drive mappings; **Esc/F7** closes.
+Press **F7** in Files to inspect drive paths and bottom fragment statistics; **Esc/F7** closes.
 See [drive mapping controls](FEATURE-drive-mappings.md).
 
 F6 opens scan statistics. See [help.md](help.md) for adaptive size/rate units
@@ -800,12 +821,12 @@ and mode progress/time estimates.
 
 **F1** opens context Help (press again to close); **F10** quits through the usual
 save/cleanup path, including while typing in a search field. Existing h/q/Ctrl+C
-shortcuts remain. The bottom row lists assigned keys: Help (F1), Scan (F3), Status (F4), Refresh (F5),
+shortcuts remain. The bottom row lists assigned keys: Help (F1), View (F3), Status (F4), Refresh (F5),
 Stats (F6), Paths (F7) and Quit (F10); unused keys are hidden. Key names are white on black. Existing per-view key
 scopes remain. Labels shorten on narrow terminals. When the scan status line is
 present, it replaces the function-key hints; removing scan sessions restores them.
 
-**F3** works like **s**: open/resume Scan from Files, hide the map while scanning
+**s** opens/resumes Scan from Files and hides the map while scanning
 continues, or restart a finished scan for the current directory/marked paths.
 
 Home paths: `~/media` uses `~0:/media` (current user's home).
@@ -886,3 +907,47 @@ file; valid older logical-path records are adopted when opened on that route.
 
 The Files table uses one type-icon slot: 📄 file, ♫ music/audio, ▶ video
 (or 📁 directory). Media icons replace the file icon; they are not added beside it.
+
+### File content and removal controls (2026-12-04)
+
+Enter opens the file format's stored preview default: hex for unknown formats,
+string for common text formats, image for supported images. F3 cycles hex/string/
+image; reopening starts at the stored default again. Content is capped at the
+video height budget and the pane width. Ctrl+U swaps Files and Quick View.
+Ctrl+N toggles missing files. Scan remains on s.
+
+Delete opens a confirmation for marked items or the cursor item, with checked
+Remove file now and Remove from db options. The line below Remove file now
+explains that unchecking queues removal for Actions/Apply. Database removal is
+independent; Ctrl+D remains database-only. Tab/arrows focus controls, Space toggles
+checkboxes, Enter confirms a button and Escape cancels. Directory deletion is recursive.
+Files and duplicate colors poll disk presence so external deletions become red.
+SQLite startup locks the main database using a .lock sidecar. If another app
+holds it, interactive startup waits before opening the database and shows a red
+corner lock. This app's own lock has no indicator. The sidecar may remain after release.
+See [contracts and limitations](FEATURE-file-controls.md).
+
+The database-lock corner on the waiting screen is clickable: its green/red circle
+indicates whether the other owner process is running. Left-click the lock or circle for database and
+lock-file paths, PID, held/released state and process status. The notification
+closes automatically, matching other notifications. Process presence and actual
+OS lock ownership are separate facts; a remaining sidecar alone is not a held lock.
+
+On the lock waiting screen, startup retries once a second and continues after the
+other instance releases the lock. q/Escape/Ctrl+C/F10 cancels. Noninteractive
+commands fail immediately if the database is busy. An unlocked leftover sidecar
+never causes the red warning; the app's own lock never causes it either.
+
+Shift+PageUp/Shift+PageDown seek backward/forward by a content page within the
+hex/string file preview from Files or Info focus, even with duplicates present. Plain page keys
+navigate Files/duplicates as before. Shift+Home/End retains filename panning.
+Hex previews include printable ASCII on the right (dots for nonprintable bytes),
+with bytes per row fitted automatically to pane width and refitted after resize.
+Each read/page remains bounded, but repeated shifted page keys load later file
+offsets. Metadata and duplicate rows remain fixed. At EOF the last page stays
+visible; Shift+PageUp returns to previously visited offsets. The Preview: mode
+label is removed; hex row addresses show the current absolute byte offset.
+
+Hex ASCII now has no inserted | separators: spaces separate it from padded hex.
+Literal | bytes in the source still display normally. Width fitting uses the
+space-only layout, including after resizing the pane.

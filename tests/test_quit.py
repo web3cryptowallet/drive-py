@@ -85,7 +85,7 @@ class QuitTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(get_cwidth(text), width)
                 with patch.object(browser.app.output, 'get_size', return_value=SimpleNamespace(columns=160)):
                     text = ''.join(value for _, value in browser.function_keys())
-                    for label in ('Help', 'Scan', 'Status', 'Refresh', 'Stats', 'Paths', 'Quit'):
+                    for label in ('Help', 'View', 'Status', 'Refresh', 'Stats', 'Paths', 'Quit'):
                         self.assertIn(label, text)
                     key_fragments = [(style, value) for style, value in browser.function_keys()
                                      if value.startswith('F')]

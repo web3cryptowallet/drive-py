@@ -55,7 +55,7 @@ class FragmentedSQLiteDBAdapter(SQLiteDBAdapter):
         self.fragments_config = fragments or {}
         self.conn.execute('CREATE TABLE IF NOT EXISTS db_fragments (prefix TEXT PRIMARY KEY, filename TEXT NOT NULL UNIQUE)')
         self.conn.commit()
-        saved = dict(self.conn.execute('SELECT prefix, filename FROM db_fragments'))
+        saved = self.fragment_routes()
         for filename in saved.values():
             if not Path(filename).is_file():
                 self.conn.close()
@@ -83,7 +83,7 @@ class FragmentedSQLiteDBAdapter(SQLiteDBAdapter):
             # Persist membership before moving anything: interrupted migration stays readable.
             with self.conn:
                 self.conn.executemany('INSERT OR IGNORE INTO db_fragments VALUES (?, ?)', requested.items())
-            saved = combined
+            saved = self.fragment_routes()
         self.routes = saved
         self.stores = {'': self._store('main')}
         for index, (prefix, filename) in enumerate(sorted(saved.items())):
@@ -205,6 +205,9 @@ class FragmentedSQLiteDBAdapter(SQLiteDBAdapter):
     # RESOLVE HASH DUPS [
     def get_hash_dups(self, hash_id):
         return set().union(*(store.get_hash_dups(hash_id) for store in self.stores.values()))
+    def get_hash_counts(self, hashes):
+        return self._get_hash_counts(hashes, [f'{store.conn.schema}.hashes'
+                                             for store in self.stores.values()])
     # RESOLVE HASH DUPS ]
     # REMOVE SUBTREE FOR FRAGMENTED SQLITE DBADAPTER [
     def _remove_subtree(self, store, path):
