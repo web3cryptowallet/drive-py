@@ -192,14 +192,16 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
                     view = tui.DriveMappingsView(browser)
                     titles = [row for row in view.lines if row and row[0][0] == 'class:header']
-                    view.animate_fragment_step(1)
+                    expected = (' : ./?, ?/?', ' : ?/., ?/?',
+                                ' : ?/?, ./?', ' : ?/?, ?/.')
+                    for step, value in enumerate(expected):
+                        view.animate_fragment_step(step)
+                        self.assertEqual(view.lines[view.fragment_start + 1][-1][1], value)
+                        self.assertEqual(view.lines[-1][-1][1], ' : ?/?')
                     self.assertIn(('class:green bold class:literal', '/'), view.lines[view.fragment_start + 1])
-                    self.assertIn('·/?', view.lines[view.fragment_start + 1][-1][1])
-                    view.animate_fragment_step(2)
-                    self.assertIn('?/·', view.lines[view.fragment_start + 1][-1][1])
                     view.animate_fragment_step(4)
-                    self.assertIn('·/?', view.lines[-1][-1][1])
-                    self.assertIn('?/?', view.lines[view.fragment_start + 1][-1][1])
+                    self.assertEqual(view.lines[-1][-1][1], ' : ./?')
+                    self.assertEqual(view.lines[view.fragment_start + 1][-1][1], ' : ?/?, ?/?')
                     self.assertEqual(titles, [row for row in view.lines if row and row[0][0] == 'class:header'])
                     await view.load_fragment_stats()
                     self.assertEqual(view.lines[-1], [

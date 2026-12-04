@@ -5797,17 +5797,24 @@ class DriveMappingsView(PTScreen):
         return rows
 
     def animate_fragment_step(self, step):
-        pending = [i for i in range(self.fragment_start, len(self.lines))
-                   if any('?/' in text or '/?' in text for _, text in self.lines[i])]
-        if not pending or self.closed:
+        if self.closed:
             return
-        active = pending[(step // 3) % len(pending)]
-        frame = ('?/?', '·/?', '?/·')[step % 3]
         lines = list(self.lines)
-        for index in pending:
-            lines[index] = [(style, text.replace('·/?', '?/?').replace('?/·', '?/?'))
+        pending = []
+        for index in range(self.fragment_start, len(lines)):
+            lines[index] = [(style, text.replace('./?', '?/?').replace('?/.', '?/?'))
                             for style, text in lines[index]]
-        lines[active] = [(style, text.replace('?/?', frame)) for style, text in lines[active]]
+            for part, (_, text) in enumerate(lines[index]):
+                start = 0
+                while (offset := text.find('?/?', start)) >= 0:
+                    pending.append((index, part, offset))
+                    start = offset + 3
+        if not pending:
+            return
+        index, part, offset = pending[(step // 2) % len(pending)]
+        style, text = lines[index][part]
+        frame = ('./?', '?/.')[step % 2]
+        lines[index][part] = (style, text[:offset] + frame + text[offset + 3:])
         self.lines = lines
         self.invalidate()
 
@@ -5815,7 +5822,7 @@ class DriveMappingsView(PTScreen):
         step = 0
         while not self.closed:
             self.animate_fragment_step(step)
-            await asyncio.sleep(1)
+            await asyncio.sleep(.5)
             step += 1
 
     async def load_fragment_stats(self):
