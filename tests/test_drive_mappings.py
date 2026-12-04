@@ -226,6 +226,14 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(any(style.endswith('fg:#ffd700') for style, char in rendered if char.isdigit()))
                     self.assertTrue(all(style.endswith('fg:#888888') for style, char in rendered if char == '/'))
                     self.assertEqual(fs.db.fragment_routes(), {})
+                    reopened = tui.DriveMappingsView(browser)
+                    reopened.animate_fragment_step(4)
+                    cached_text = '\n'.join(''.join(value for _, value in row) for row in reopened.display_lines())
+                    self.assertIn('offline : ·1/?9.0 MB', cached_text)
+                    fs.db.add_scanned_file('/offline/new', 'md5:new', 1_000_000)
+                    await reopened.load_fragment_stats()
+                    refreshed = '\n'.join(''.join(value for _, value in row) for row in reopened.display_lines())
+                    self.assertIn('offline : 2 files, 10.0 MB', refreshed)
                 finally:
                     fs.db.conn.close()
 

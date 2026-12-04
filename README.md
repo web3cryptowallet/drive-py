@@ -38,7 +38,8 @@ The title shows the active mode. See [file sorting](FEATURE-file-sort.md).
 F7 shows drive paths and the fragment map (`path → database`), with statistics at the bottom:
 `path : files-to-move/files, bytes-to-move/bytes` (MB, GB, etc.). Statistics use
 the same report as `./run.sh --map-fragments --fragment-stats` and load in the
-background. Unavailable configured drives stay visible in red with saved catalog data.
+background on every opening; last results are cached in SQLite and displayed while refreshing.
+Unavailable configured drives stay visible in red with saved catalog data.
 The bottom Configured drives section includes alias totals even without fragment routes.
 Esc or F7 closes. `o` toggles one/all expansion depth.
 See [mapping controls](FEATURE-drive-mappings.md).

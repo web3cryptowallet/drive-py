@@ -142,3 +142,15 @@ def configured_drive_statistics(settings, paths):
                 size += total
             result[path] = (count, size)
         return result
+
+
+def save_drive_statistics(settings, report, totals):
+    """Persist only completed F7 snapshots, independently of catalog transactions."""
+    import json
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(database_path(settings))) as conn, conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS f7_statistics_cache '
+                     '(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
+        conn.execute('INSERT OR REPLACE INTO f7_statistics_cache VALUES (1, ?)',
+                     (json.dumps({'report': report, 'totals': totals}),))

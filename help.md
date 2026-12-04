@@ -790,7 +790,9 @@ The rows use the same read-only report as
 config/auto proposals, including `/` for the main database. Bytes use B/KB/MB/GB/
 TB/PB. Counts refer to catalog records; move counts identify records in a different
 database from their planned destination. New unregistered destinations are included
-without creating/activating them. Statistics load in the background; `?/?` appears
+without creating/activating them. Statistics recalculate in the background on every opening. Last completed results
+are cached in SQLite and shown with marker prefixes (for example `·123/?555`);
+without cached values, `?/?` appears
 until ready, animating one placeholder at a time (`·/?` then `?/·`) every 0.5 seconds,
 left to right and then down to the next line. Other placeholders stay `?/?`. Loading markers share the drive’s green/red color; all `/` characters are gray
 and numeric values are gold; digits within letter-led labels retain their usual color.
