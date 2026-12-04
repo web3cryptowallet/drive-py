@@ -113,3 +113,32 @@ def fragment_statistics(settings, routes):
                         report[owner]['files_to_move'] += 1
                         report[owner]['bytes_to_move'] += size or 0
         return report
+
+
+def configured_drive_statistics(settings, paths):
+    """Read configured alias totals across saved stores without activating routes."""
+    import sqlite3
+    from contextlib import ExitStack, closing
+    with ExitStack() as stack:
+        def open_store(filename):
+            uri = Path(filename).expanduser().resolve().as_uri() + '?mode=ro'
+            conn = stack.enter_context(closing(sqlite3.connect(uri, uri=True)))
+            conn.execute('BEGIN')
+            return conn
+        main = open_store(database_path(settings))
+        registered = (dict(main.execute('SELECT prefix, filename FROM db_fragments'))
+                      if main.execute("SELECT 1 FROM sqlite_master WHERE name='db_fragments'").fetchone()
+                      else {})
+        stores = [main] + [open_store(filename) for filename in registered.values()]
+        result = {}
+        for path in paths:
+            count = size = 0
+            for conn in stores:
+                files, total = conn.execute(
+                    'SELECT count(*), coalesce(sum(size), 0) FROM nodes '
+                    'WHERE is_dir=0 AND (id=? OR substr(id,1,?)=?)',
+                    (path, len(path) + 1, path + '/')).fetchone()
+                count += files
+                size += total
+            result[path] = (count, size)
+        return result

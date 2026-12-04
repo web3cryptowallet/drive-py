@@ -5727,7 +5727,6 @@ class DriveMappingsView(PTScreen):
             else 'class:red bold class:literal')
         def path_fragment(path):
             return ('class:green class:literal' if available(path)
-
                     else 'class:red class:literal', path)
         def mapping_row(alias, source, local):
             return [('ansicyan bold class:literal' if available(local) else 'class:red bold class:literal', alias),
@@ -5757,6 +5756,7 @@ class DriveMappingsView(PTScreen):
                         path_fragment(os.path.expanduser("~"))],
                        [('ansicyan bold class:literal', ':/'), ('', ' → '), path_fragment('/')],
                        ]
+        self.configured_drives = {'/' + alias.strip('/'): alias for alias in sorted(aliases)}
         self.fragment_start = len(self.lines)
         if self.fragment_settings is not None:
             paths = {'/': db.db_path, **db.fragment_routes(), **self.fragment_routes}
@@ -5771,6 +5771,8 @@ class DriveMappingsView(PTScreen):
             self.lines += [[('', '')]] + [
                 [(self.fragment_style(path), path), ('', ' : ?/?, ?/?')]
                 for path in sorted(paths)]
+        if self.fragment_settings is not None:
+            self.lines += self.configured_drive_rows()
         self.table = RowsControl(lambda: self.lines, cache=True)
         self.horizontal = HorizontalBar(self.table)
         self.focus = self.table
@@ -5787,10 +5789,18 @@ class DriveMappingsView(PTScreen):
         if self.fragment_settings is not None:
             self.task = self.browser.app.create_background_task(self.load_fragment_stats())
 
+    def configured_drive_rows(self, totals=None):
+        rows = [[('', '')], [('class:header', 'Configured drives · alias : files, bytes')]]
+        for path, alias in self.configured_drives.items():
+            value = '? files, ?' if totals is None else f'{totals[path][0]} files, {scan_size(totals[path][1])}'
+            rows.append([(self.fragment_style(path), alias), ('', ' : ' + value)])
+        return rows
+
     async def load_fragment_stats(self):
-        from vfs.mounts import fragment_statistics
+        from vfs.mounts import fragment_statistics, configured_drive_statistics
         try:
             report = await background_call(fragment_statistics, self.fragment_settings, self.fragment_routes)
+            totals = await background_call(configured_drive_statistics, self.fragment_settings, self.configured_drives)
         except (OSError, ValueError, sqlite3.Error) as exc:
             if not self.closed:
                 self.browser.show_notification(str(exc), error=True)
@@ -5802,7 +5812,7 @@ class DriveMappingsView(PTScreen):
             counts = f"{values['files_to_move']}/{values['files']}"
             sizes = f"{scan_size(values['bytes_to_move'])}/{scan_size(values['bytes'])}"
             rows.append([(self.fragment_style(path), path), ('', f' : {counts}, {sizes}')])
-        self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows
+        self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows + self.configured_drive_rows(totals)
         self.invalidate()
 
     def close(self):

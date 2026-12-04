@@ -795,6 +795,9 @@ until ready. **Esc/F7** closes, and reopening refreshes the snapshot. Section ti
 The fragment map includes saved SQL routes, startup proposals and the main database.
 Unavailable configured drives remain listed in red, with statistics from the saved
 catalog. Empty directories under /media, /mnt and /run/media require a mounted ancestor.
+The bottom “Configured drives” section lists every configured alias with saved
+file counts and sizes across all database stores, even without a fragment route.
+Unavailable aliases are red.
 Memory/Redis and in-memory SQLite show path mappings without file-backed stats.
 
 **F7** opens drive mappings; **o** toggles one/all expansion levels.

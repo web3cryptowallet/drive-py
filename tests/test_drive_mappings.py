@@ -150,7 +150,7 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                         view = tui.DriveMappingsView(browser)
                         await view.load_fragment_stats()
                     text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
-                    stats = [''.join(value for _, value in row) for row in view.lines[view.fragment_start + 1:]]
+                    stats = [''.join(value for _, value in row) for row in view.lines[view.fragment_start + 1:] if row and row[0][1].startswith('/')]
                     self.assertEqual(stats, ['/ : 0/0, 0.0 B/0.0 B',
                                              '/disk : 1/2, 2.0 GB/3.0 GB',
                                              '/disk/photos : 1/1, 3.0 MB/3.0 MB',
@@ -161,6 +161,8 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     parts = [part for row in view.lines for part in row]
                     self.assertIn(('class:red bold class:literal', '/offline'), parts)
                     self.assertIn(('class:red bold class:literal', 'offline'), parts)
+                    self.assertIn('Configured drives · alias : files, bytes', text)
+                    self.assertIn('offline : 1 files, 7.0 MB', text)
                     self.assertIn(('class:red class:literal', str(root / 'absent')), parts)
                     self.assertIn('Fragments · path : files-to-move/files, bytes-to-move/bytes', text)
                     for prose in ('SQLite drive map', 'Split routing', '-refragment', ' · active', ' · mounted'):
@@ -176,6 +178,27 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(fs.db.stores['/disk/photos'].get_hash_dups('md5:new:3'))
                     self.assertFalse(fs.db.stores['/disk'].get_hash_dups('md5:new:3'))
                     self.assertTrue(fs.db.stores[''].get_hash_dups('md5:pending:2000000000'))
+                finally:
+                    fs.db.conn.close()
+
+    async def test_offline_alias_without_fragment_has_bottom_database_totals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(tui.aliases, {'offline': str(root / 'absent')}, clear=True), \
+                    patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                fs = VirtualFS(None, 'sqlite', db_path=str(root / 'main.sqlite'))
+                try:
+                    fs.db.add_scanned_file('/offline/saved', 'md5:saved', 9_000_000)
+                    browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
+                    view = tui.DriveMappingsView(browser)
+                    await view.load_fragment_stats()
+                    self.assertEqual(view.lines[-1], [
+                        ('class:red bold class:literal', 'offline'), ('', ' : 1 files, 9.0 MB')])
+                    text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+                    for title in ('Alias · source prefix → local path', 'Namespaces',
+                                  'Fragment map · path → database', 'Configured drives · alias : files, bytes'):
+                        self.assertIn(title, text)
+                    self.assertEqual(fs.db.fragment_routes(), {})
                 finally:
                     fs.db.conn.close()
 
