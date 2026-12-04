@@ -5769,7 +5769,7 @@ class DriveMappingsView(PTScreen):
                 'Fragments · path : files-to-move/files, bytes-to-move/bytes')]]
             self.fragment_start = len(self.lines)
             self.lines += [[('', '')]] + [
-                [(self.fragment_style(path), path), ('', ' : ?/?, ?/?')]
+                [(self.fragment_style(path), path), (self.fragment_style(path), ' : ?/?, ?/?')]
                 for path in sorted(paths)]
         if self.fragment_settings is not None:
             self.lines += self.configured_drive_rows()
@@ -5793,7 +5793,7 @@ class DriveMappingsView(PTScreen):
         rows = [[('', '')], [('class:header', 'Configured drives · alias : files, bytes')]]
         for path, alias in self.configured_drives.items():
             value = '?/?' if totals is None else f'{totals[path][0]} files, {scan_size(totals[path][1])}'
-            rows.append([(self.fragment_style(path), alias), ('', ' : ' + value)])
+            rows.append([(self.fragment_style(path), alias), (self.fragment_style(path), ' : ' + value)])
         return rows
 
     def animate_fragment_step(self, step):
@@ -5802,7 +5802,7 @@ class DriveMappingsView(PTScreen):
         lines = list(self.lines)
         pending = []
         for index in range(self.fragment_start, len(lines)):
-            lines[index] = [(style, text.replace('./?', '?/?').replace('?/.', '?/?'))
+            lines[index] = [(style, text.replace('·/?', '?/?').replace('?/·', '?/?'))
                             for style, text in lines[index]]
             for part, (_, text) in enumerate(lines[index]):
                 start = 0
@@ -5813,7 +5813,7 @@ class DriveMappingsView(PTScreen):
             return
         index, part, offset = pending[(step // 2) % len(pending)]
         style, text = lines[index][part]
-        frame = ('./?', '?/.')[step % 2]
+        frame = ('·/?', '?/·')[step % 2]
         lines[index][part] = (style, text[:offset] + frame + text[offset + 3:])
         self.lines = lines
         self.invalidate()
@@ -5847,7 +5847,7 @@ class DriveMappingsView(PTScreen):
         for path, values in sorted(report.items()):
             counts = f"{values['files_to_move']}/{values['files']}"
             sizes = f"{scan_size(values['bytes_to_move'])}/{scan_size(values['bytes'])}"
-            rows.append([(self.fragment_style(path), path), ('', f' : {counts}, {sizes}')])
+            rows.append([(self.fragment_style(path), path), (self.fragment_style(path), f' : {counts}, {sizes}')])
         self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows + self.configured_drive_rows(totals)
         self.invalidate()
 
