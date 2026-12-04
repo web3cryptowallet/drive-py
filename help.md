@@ -793,7 +793,8 @@ database from their planned destination. New unregistered destinations are inclu
 without creating/activating them. Statistics load in the background; `?/?` appears
 until ready, animating one placeholder at a time (`·/?` then `?/·`) every 0.5 seconds,
 left to right and then down to the next line. Other placeholders stay `?/?`. Loading markers share the drive’s green/red color; all `/` characters are gray
-and numeric characters are gold.
+and numeric values are gold; digits within letter-led labels retain their usual color.
+Zero byte sizes display as `0` without units.
 Available drive labels are green; unavailable labels are red. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
 The fragment map includes saved SQL routes, startup proposals and the main database.
 Unavailable configured drives remain listed in red, with statistics from the saved

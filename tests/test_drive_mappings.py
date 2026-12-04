@@ -151,10 +151,10 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                         await view.load_fragment_stats()
                     text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
                     stats = [''.join(value for _, value in row) for row in view.lines[view.fragment_start + 1:] if row and row[0][1].startswith('/')]
-                    self.assertEqual(stats, ['/ : 0/0, 0.0 B/0.0 B',
+                    self.assertEqual(stats, ['/ : 0/0, 0/0',
                                              '/disk : 1/2, 2.0 GB/3.0 GB',
                                              '/disk/photos : 1/1, 3.0 MB/3.0 MB',
-                                             '/offline : 0/1, 0.0 B/7.0 MB'])
+                                             '/offline : 0/1, 0/7.0 MB'])
                     self.assertLess(text.index(':/ → /'), text.index('/disk :'))
                     self.assertIn('Alias · source prefix → local path', text)
                     self.assertIn('Namespaces', text)
@@ -180,6 +180,17 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(fs.db.stores[''].get_hash_dups('md5:pending:2000000000'))
                 finally:
                     fs.db.conn.close()
+
+    def test_numeric_tokens_and_zero_size(self):
+        view = object.__new__(tui.DriveMappingsView)
+        view.lines = [[('class:red class:literal', 'Drive12 alpha123 12 0.5/0')]]
+        rendered = view.display_lines()[0]
+        for style, char in rendered[:16]:
+            self.assertNotIn('fg:#ffd700', style)
+        self.assertTrue(all('fg:#ffd700' in style for style, char in rendered[17:]
+                            if char.isdigit() or char == '.'))
+        self.assertEqual(view.fragment_size(0), '0')
+        self.assertEqual(view.fragment_size(1_000_000), '1.0 MB')
 
     async def test_offline_alias_without_fragment_has_bottom_database_totals(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -212,7 +223,7 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                                   'Fragment map · path → database', 'Configured drives · alias : files, bytes'):
                         self.assertIn(title, text)
                     rendered = [part for row in view.display_lines() for part in row]
-                    self.assertTrue(all(style.endswith('fg:#ffd700') for style, char in rendered if char.isdigit()))
+                    self.assertTrue(any(style.endswith('fg:#ffd700') for style, char in rendered if char.isdigit()))
                     self.assertTrue(all(style.endswith('fg:#888888') for style, char in rendered if char == '/'))
                     self.assertEqual(fs.db.fragment_routes(), {})
                 finally:
@@ -229,7 +240,7 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                 view = tui.DriveMappingsView(browser)
                 await view.load_fragment_stats()
                 text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
-                self.assertIn('/proposed : 0/0, 0.0 B/0.0 B', text)
+                self.assertIn('/proposed : 0/0, 0/0', text)
                 self.assertNotIn('-refragment', text)
                 self.assertIn(f'/proposed → {proposed}', text)
                 self.assertIn(f'/ → {main}', text)

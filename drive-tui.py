@@ -5789,21 +5789,31 @@ class DriveMappingsView(PTScreen):
         # Keep semantic loading strings intact while styling their individual glyphs.
         if getattr(self, '_display_source', None) is not self.lines:
             self._display_source = self.lines
-            self._display_lines = [
-                [(style + (' fg:#ffd700' if char.isdigit() else
-                           ' fg:#888888' if char == '/' else ''), char)
-                 for style, text in row for char in text]
-                for row in self.lines]
+            self._display_lines = []
+            for row in self.lines:
+                rendered = []
+                for style, text in row:
+                    numeric = {index for match in NUMBER_TEXT.finditer(text)
+                               for index in range(match.start(), match.end())}
+                    rendered.extend(
+                        (style + (' fg:#ffd700' if index in numeric else
+                                  ' fg:#888888' if char == '/' else ''), char)
+                        for index, char in enumerate(text))
+                self._display_lines.append(rendered)
         return self._display_lines
 
     def start(self):
         if self.fragment_settings is not None:
             self.task = self.browser.app.create_background_task(self.load_fragment_stats())
 
+    @staticmethod
+    def fragment_size(size):
+        return scan_size(size) if size else '0'
+
     def configured_drive_rows(self, totals=None):
         rows = [[('', '')], [('class:header', 'Configured drives · alias : files, bytes')]]
         for path, alias in self.configured_drives.items():
-            value = '?/?' if totals is None else f'{totals[path][0]} files, {scan_size(totals[path][1])}'
+            value = '?/?' if totals is None else f'{totals[path][0]} files, {self.fragment_size(totals[path][1])}'
             rows.append([(self.fragment_style(path), alias), (self.fragment_style(path), ' : ' + value)])
         return rows
 
@@ -5857,7 +5867,7 @@ class DriveMappingsView(PTScreen):
         rows = []
         for path, values in sorted(report.items()):
             counts = f"{values['files_to_move']}/{values['files']}"
-            sizes = f"{scan_size(values['bytes_to_move'])}/{scan_size(values['bytes'])}"
+            sizes = f"{self.fragment_size(values['bytes_to_move'])}/{self.fragment_size(values['bytes'])}"
             rows.append([(self.fragment_style(path), path), (self.fragment_style(path), f' : {counts}, {sizes}')])
         self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows + self.configured_drive_rows(totals)
         self.invalidate()
