@@ -5723,13 +5723,13 @@ class DriveMappingsView(PTScreen):
                 return False
             return True
         self.fragment_style = lambda path: (
-            'ansicyan bold class:literal' if path == '/' or available(get_real_path(path))
+            'class:green bold class:literal' if path == '/' or available(get_real_path(path))
             else 'class:red bold class:literal')
         def path_fragment(path):
             return ('class:green class:literal' if available(path)
                     else 'class:red class:literal', path)
         def mapping_row(alias, source, local):
-            return [('ansicyan bold class:literal' if available(local) else 'class:red bold class:literal', alias),
+            return [('class:green bold class:literal' if available(local) else 'class:red bold class:literal', alias),
                     ('', ' · '), path_fragment(source) if source != '—' else ('', source), ('', ' → '),
                     path_fragment(local)]
         self.task = None
@@ -5792,12 +5792,35 @@ class DriveMappingsView(PTScreen):
     def configured_drive_rows(self, totals=None):
         rows = [[('', '')], [('class:header', 'Configured drives · alias : files, bytes')]]
         for path, alias in self.configured_drives.items():
-            value = '? files, ?' if totals is None else f'{totals[path][0]} files, {scan_size(totals[path][1])}'
+            value = '?/?' if totals is None else f'{totals[path][0]} files, {scan_size(totals[path][1])}'
             rows.append([(self.fragment_style(path), alias), ('', ' : ' + value)])
         return rows
 
+    def animate_fragment_step(self, step):
+        pending = [i for i in range(self.fragment_start, len(self.lines))
+                   if any('?/' in text or '/?' in text for _, text in self.lines[i])]
+        if not pending or self.closed:
+            return
+        active = pending[(step // 3) % len(pending)]
+        frame = ('?/?', '·/?', '?/·')[step % 3]
+        lines = list(self.lines)
+        for index in pending:
+            lines[index] = [(style, text.replace('·/?', '?/?').replace('?/·', '?/?'))
+                            for style, text in lines[index]]
+        lines[active] = [(style, text.replace('?/?', frame)) for style, text in lines[active]]
+        self.lines = lines
+        self.invalidate()
+
+    async def animate_fragments(self):
+        step = 0
+        while not self.closed:
+            self.animate_fragment_step(step)
+            await asyncio.sleep(1)
+            step += 1
+
     async def load_fragment_stats(self):
         from vfs.mounts import fragment_statistics, configured_drive_statistics
+        animation = asyncio.create_task(self.animate_fragments())
         try:
             report = await background_call(fragment_statistics, self.fragment_settings, self.fragment_routes)
             totals = await background_call(configured_drive_statistics, self.fragment_settings, self.configured_drives)
@@ -5805,6 +5828,12 @@ class DriveMappingsView(PTScreen):
             if not self.closed:
                 self.browser.show_notification(str(exc), error=True)
             return
+        finally:
+            animation.cancel()
+            try:
+                await animation
+            except asyncio.CancelledError:
+                pass
         if self.closed:
             return
         rows = []

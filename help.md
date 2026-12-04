@@ -791,7 +791,8 @@ config/auto proposals, including `/` for the main database. Bytes use B/KB/MB/GB
 TB/PB. Counts refer to catalog records; move counts identify records in a different
 database from their planned destination. New unregistered destinations are included
 without creating/activating them. Statistics load in the background; `?/?` appears
-until ready. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
+until ready, cycling one row at a time through `?/? → ·/? → ?/·` every second.
+Available drive labels are green; unavailable labels are red. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
 The fragment map includes saved SQL routes, startup proposals and the main database.
 Unavailable configured drives remain listed in red, with statistics from the saved
 catalog. Empty directories under /media, /mnt and /run/media require a mounted ancestor.
