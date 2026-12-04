@@ -24,14 +24,38 @@ Supported values:
 # SETTINGS JSON [
 {
     "db": "sqlite",
-    "db_fragments": {}
+    "db_dir": "",
+    "db_filename": "drivevfs",
+    "db_fragments_auto": false,
+    "db_fragments": {
+        "/1T": "fragments/1T.sqlite",
+        "/1T/photos": "fragments/1T-photos.sqlite",
+        "/~:/test0": "fragments/test0.sqlite"
+    }
 }
 # SETTINGS JSON ]
 
 # Path fragments: add catalog prefixes (after MAP DRIVES alias translation) to
-# db_fragments, for example {"/1T": "fragments/1T.sqlite"}. Relative database
-# filenames resolve from the launch directory. Activate new paths explicitly:
+# db_fragments. Examples above split drive 1T, its nested photos directory,
+# and launch-relative test0 (internal catalog prefix /~:/test0).
+# Relative fragment filenames resolve from the launch directory, independently
+# of db_dir. Edit these examples for your catalog before activating them:
 # ./run.sh -refragment
 # Migration is lazy when browsing directories or writing files. Nested paths use
-# the longest matching prefix; unassigned data stays in drivevfs.
+# the longest matching prefix; unassigned data stays in the main catalog (default drivevfs).
 # Export to a new/empty directory: ./run.sh -export-livelog /tmp/catalog-export
+
+# db_dir and db_filename select the main SQLite catalog (default: ./drivevfs).
+# Empty db_dir uses the launch working directory (run.sh: project directory).
+# Relative directories, ~ (home), and symlink directories are supported.
+# The parent directory must already exist; changing the path does not move data.
+
+# Set db_fragments_auto to true to build routes from Linux mounted data drives.
+# Root/system mounts are excluded. Existing drive aliases are reused.
+# Generated files live in <db_dir>/fragments; explicit db_fragments win.
+# Run ./run.sh -refragment to activate newly discovered routes.
+# Saved routes remain attached when a mount disappears; keep all database files.
+# Preview the effective map without opening databases: ./run.sh --map-fragments
+# Optional slower move counts/bytes and planned totals:
+# ./run.sh --map-fragments --fragment-stats
+# files_to_move / bytes_to_move exclude files already stored in their destination.

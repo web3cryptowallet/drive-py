@@ -30,3 +30,13 @@ def load_config(filename="config.sh"):
     settings = log._tree._items.get('SETTINGS JSON')
     return json.loads('\n'.join(settings._ss)) if settings is not None else {}
 # LOAD DRIVE MAPPINGS AND APPLICATION SETTINGS ]
+
+
+def database_path(settings):
+    """Resolve separate directory/name settings, retaining legacy full paths."""
+    if 'db_dir' in settings or 'db_filename' in settings:
+        filename = settings.get('db_filename', 'drivevfs')
+        if not isinstance(filename, str) or not filename or filename in ('.', '..') or '/' in filename or '\\' in filename:
+            raise ValueError('db_filename must be a filename without directory components')
+        return str(Path(settings.get('db_dir', '')).expanduser() / filename)
+    return str(Path(settings.get('db_path', 'drivevfs')).expanduser())

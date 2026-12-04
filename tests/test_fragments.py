@@ -150,11 +150,14 @@ class FragmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'config.sh').write_text('# SETTINGS JSON [\n' + json.dumps(
-                {'db_fragments': {'/disk': 'fragments/disk.sqlite'}}) + '\n# SETTINGS JSON ]\n')
+                {'db_path': 'catalog.sqlite',
+                 'db_fragments': {'/disk': 'fragments/disk.sqlite'}}) + '\n# SETTINGS JSON ]\n')
             command = [sys.executable, str(Path(__file__).resolve().parents[1] / 'drive-tui.py'), '-c', 'sqlite']
             result = subprocess.run(command + ['-refragment', '-export-livelog', 'export'],
                                     cwd=root, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / 'catalog.sqlite').is_file())
+            self.assertFalse((root / 'drivevfs').exists())
             self.assertTrue((root / 'fragments/disk.sqlite').is_file())
             self.assertEqual(len(json.loads((root / 'export/db-paths.json').read_text())), 2)
     # VERIFY CLI CONFIG ACTIVATION AND HEADLESS EXPORT ]

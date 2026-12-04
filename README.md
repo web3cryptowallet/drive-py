@@ -34,6 +34,17 @@ Ctrl+D resets scan information for selected files still on disk; they remain
 orange until rescanned with `s`. SQLite cleanup avoids decoding unrelated saved
 scan payloads. See [database reset details](FEATURE-database-trash.md).
 The launcher uses uv to install dependencies and starts with a SQLite catalog.
+Set `"db_dir": ""` and `"db_filename": "drivevfs"` in the `SETTINGS JSON`
+section of `config.sh` to choose the SQLite directory and filename. Relative
+directories use the launch working directory; empty means that directory.
+`~` and symlink directories are supported. Changing the setting does not move existing data. See
+[database path configuration](FEATURE-database-path.md).
+Set `"db_fragments_auto": true` to build fragment routes from Linux mounted drives.
+Preview with `./run.sh --map-fragments`; add `--fragment-stats` for a slower
+read-only count of files and bytes that need to move (`files_to_move`,
+`bytes_to_move`), alongside total files/bytes per planned fragment. Activate new routes with
+`./run.sh -refragment`. Explicit fragment entries override generated routes.
+See [automatic drive fragments](FEATURE-auto-drive-fragments.md).
 Pass a directory to browse or `-d` to load scan logs:
 
 ```bash

@@ -7827,9 +7827,11 @@ def load_vfs(args):
             files.extend(sorted(Path(root).rglob('llog-llogfiles.sh')))
     if args.cache == 'sqlite':
         options = {}
+        if getattr(args, 'db_path', None) is not None:
+            options['db_path'] = args.db_path
         if getattr(args, 'fragments', None) or getattr(args, 'refragment', False):
-            options = {'fragments': getattr(args, 'fragments', {}),
-                       'refragment': getattr(args, 'refragment', False)}
+            options.update(fragments=getattr(args, 'fragments', {}),
+                           refragment=getattr(args, 'refragment', False))
         fs = VirtualFS(None, 'sqlite', **options)
         try:
             if args.build:
@@ -7864,6 +7866,10 @@ def main():
     modes.add_argument('-u', '--update', action='store_true', help='Update SQLite cache from logs')
     parser.add_argument('-refragment', '--refragment', action='store_true',
                         help='Activate configured path fragments and migrate stored data in batches')
+    parser.add_argument('--fragment-stats', action='store_true',
+                        help='With --map-fragments, count files and bytes to move per planned fragment (slower)')
+    parser.add_argument('--map-fragments', action='store_true',
+                        help='Print configured and auto-discovered fragment map as JSON, then exit')
     parser.add_argument('-export-livelog', '--export-livelog', metavar='DIR',
                         help='Export database paths and catalog data to a livelog directory, then exit')
     args = parser.parse_args()
@@ -7873,8 +7879,24 @@ def main():
         parser.error(f'Startup path is not a directory: {args.path}')
     if (args.refragment or args.export_livelog) and args.cache != 'sqlite':
         parser.error('--refragment and --export-livelog require -c sqlite')
+    if args.fragment_stats and (not args.map_fragments or args.cache != 'sqlite'):
+        parser.error('--fragment-stats requires --map-fragments and -c sqlite')
     settings = load_config()
-    args.fragments = settings.get('db_fragments', {})
+    from vfs.config import database_path
+    args.db_path = database_path(settings)
+    from vfs.mounts import fragment_map
+    args.fragments = fragment_map(settings)
+    if args.map_fragments:
+        result = args.fragments
+        if args.fragment_stats:
+            from vfs.mounts import fragment_statistics
+            import sqlite3
+            try:
+                result = fragment_statistics(settings, args.fragments)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                parser.error(str(error))
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
     fs = load_vfs(args)
     try:
         if args.export_livelog:

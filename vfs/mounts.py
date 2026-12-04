@@ -1,0 +1,115 @@
+"""Discover Linux data mounts and build stable, opt-in fragment routes."""
+import hashlib
+import os
+from pathlib import Path
+import re
+
+from .config import database_path
+from .paths import aliases, disabled_prefixes, prefixes
+
+
+def mounted_drives(filename='/proc/self/mountinfo'):
+    """Return data mountpoints, excluding root, pseudo filesystems and system trees."""
+    result = set()
+    for line in Path(filename).read_text().splitlines():
+        left, separator, right = line.partition(' - ')
+        fields, details = left.split(), right.split()
+        if not separator or len(fields) < 5 or len(details) < 2:
+            continue
+        decode = lambda value: re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), value)
+        mount, source = decode(fields[4]), decode(details[1])
+        filesystem = details[0]
+        if mount == '/' or any(mount == p or mount.startswith(p + '/')
+                               for p in ('/proc', '/sys', '/dev', '/run', '/etc', '/snap', '/tmp')):
+            continue
+        if filesystem == 'squashfs' or (fields[3] != '/' and filesystem != 'btrfs'):
+            continue
+        if not (source.startswith('/dev/') or filesystem in
+                ('nfs', 'nfs4', 'cifs', 'smb3', 'fuse.sshfs')):
+            continue
+        result.add(mount)
+    return sorted(result)
+
+
+def fragment_map(settings, mounts=None):
+    """Merge discovered routes with explicit config, without activating or persisting."""
+    explicit = settings.get('db_fragments', {})
+    if not settings.get('db_fragments_auto', False):
+        return dict(explicit)
+    if mounts is None:
+        mounts = mounted_drives()
+    directory = Path(database_path(settings)).parent / 'fragments'
+    routes = {}
+    for mount in sorted(set(mounts)):
+        physical = os.path.realpath(mount)
+        if any(mount == p or mount.startswith(p.rstrip('/') + '/')
+               for p in disabled_prefixes):
+            continue
+        candidates = [(alias, os.path.realpath(os.path.expanduser(local)))
+                      for alias, local in aliases.items() if local != '0']
+        candidates += [(entry['alias'], os.path.realpath(os.path.expanduser(entry['local'])))
+                       for entry in prefixes.values() if entry['local'] != '0']
+        prefix = mount
+        for alias, local in sorted(candidates, key=lambda item: (-len(item[1]), item[0])):
+            if physical == local or physical.startswith(local.rstrip('/') + '/'):
+                prefix = '/' + alias.strip('/') + physical[len(local):]
+                break
+        prefix = '/' + prefix.strip('/')
+        if prefix == '/':
+            continue
+        digest = hashlib.sha256(prefix.encode()).hexdigest()[:16]
+        label = re.sub(r'[^a-zA-Z0-9._-]', '_', Path(prefix).name)[:48] or 'drive'
+        routes[prefix] = str(directory / f'{label}-{digest}.sqlite')
+    # Normalize explicit prefixes through the same adapter contract before merging.
+    from .adapter.fragmented import catalog_path
+    routes.update({catalog_path(prefix): filename for prefix, filename in explicit.items()})
+    return routes
+
+
+def fragment_statistics(settings, routes):
+    """Count planned totals and records whose physical database must change."""
+    import sqlite3
+    from contextlib import ExitStack, closing
+    from .adapter.fragmented import catalog_path
+
+    def open_catalog(stack, filename):
+        path = Path(filename).expanduser().resolve()
+        conn = stack.enter_context(closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)))
+        conn.execute('BEGIN')
+        return conn
+
+    with ExitStack() as stack:
+        main = open_catalog(stack, database_path(settings))
+        registered = (dict(main.execute('SELECT prefix, filename FROM db_fragments'))
+                      if main.execute("SELECT 1 FROM sqlite_master WHERE name='db_fragments'").fetchone()
+                      else {})
+        planned = dict(registered)
+        for prefix, filename in routes.items():
+            prefix = catalog_path(prefix)
+            if prefix in ('', '/'):
+                raise ValueError('Fragment prefixes must be non-root catalog paths')
+            if prefix in registered and Path(filename).expanduser().resolve() != Path(registered[prefix]).resolve():
+                raise ValueError(f'Cannot change database filename for existing fragment {prefix}')
+            planned[prefix] = filename
+        destinations = {'/': database_path(settings), **planned}
+        report = {prefix: {'database': filename, 'files': 0, 'bytes': 0,
+                           'files_to_move': 0, 'bytes_to_move': 0}
+                  for prefix, filename in destinations.items()}
+        targets = {prefix: Path(filename).expanduser().resolve()
+                   for prefix, filename in destinations.items()}
+        ordered = sorted(planned, key=len, reverse=True)
+        connections = [(targets['/'], main)] + [
+            (Path(filename).expanduser().resolve(), open_catalog(stack, filename))
+            for filename in registered.values()]
+        for source, conn in connections:
+            cursor = conn.execute('SELECT id, size FROM nodes WHERE is_dir=0')
+            while rows := cursor.fetchmany(1000):
+                for identity, size in rows:
+                    owner = next((prefix for prefix in ordered
+                                  if identity == prefix or identity.startswith(prefix + '/')), '/')
+                    report[owner]['files'] += 1
+                    report[owner]['bytes'] += size or 0
+                    if source != targets[owner]:
+                        report[owner]['files_to_move'] += 1
+                        report[owner]['bytes_to_move'] += size or 0
+        return report
