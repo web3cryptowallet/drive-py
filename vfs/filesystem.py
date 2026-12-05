@@ -98,7 +98,7 @@ class VirtualFS:
             return None
         route = node.info.get('_navigation_path')
         if route and route != '/:':
-            return self.get_from_path(route.rsplit('/', 1)[0] or '/:')
+            return self.get_from_path(route.rsplit('/', 1)[0] or '/')
         return self.get_from_path(node.parent_id)
 
     def _home_identity(self, path):
@@ -126,7 +126,9 @@ class VirtualFS:
         node = self._lookup_child(parent, name, catalog_lookup=catalog_lookup,
                                   catalog_root=catalog_root, stat_info=stat_info)
         route = parent.info.get('_navigation_path')
-        if node is not None and route:
+        if node is not None and parent.id == '' and name in aliases:
+            node = self._with_navigation_path(node, '/' + name)
+        elif node is not None and route:
             node = self._with_navigation_path(node, route.rstrip('/') + '/' + name)
         return node
 
@@ -240,6 +242,8 @@ class VirtualFS:
                         if parent.id == '' and os.path.normpath(get_real_path(child.id)) != os.path.join(real, name):
                             continue
                         equivalent.setdefault(name, child)
+        for name, child in equivalent.items():
+            children.setdefault(name, child)
         canonical_parent = self._home_identity(node.id) if node.id else ''
         # A child that is itself a mount/home root needs full path equivalence.
         boundary_names = set()
@@ -282,6 +286,9 @@ class VirtualFS:
             # A navigation entry, never a catalog insertion. Explicit : bypasses aliases.
             children.pop(':', None)
             children['/'] = self._child(node, '/')
+        if not node.id:
+            children = {name: self._with_navigation_path(child, '/' + name) if name in aliases else child
+                        for name, child in children.items()}
         route = node.info.get('_navigation_path')
         if route:
             children = {name: self._with_navigation_path(child, route.rstrip('/') + '/' + name)
@@ -388,7 +395,8 @@ class VirtualFS:
         original = fullpath
         if not fullpath.startswith('/'):
             fullpath = self.decode_source_path(fullpath)
-        fullpath = self._home_identity(fullpath)
+        if fullpath.lstrip('/').split('/', 1)[0] not in aliases:
+            fullpath = self._home_identity(fullpath)
         path, parts = normalize_path(fullpath)
         node = self.db.get_root()
         for p in parts:

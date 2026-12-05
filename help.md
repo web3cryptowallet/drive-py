@@ -964,3 +964,8 @@ label is removed; hex row addresses show the current absolute byte offset.
 Hex ASCII now has no inserted | separators: spaces separate it from padded hex.
 Literal | bytes in the source still display normally. Width fitting uses the
 space-only layout, including after resizing the pane.
+
+Path history: `[` back, `]` forward; click `< >` at the right of the path label in the file table’s top border. Long paths retain their ending with `...`. Missing directories are
+skipped with one notification showing the first and last unavailable paths.
+The leftmost `<` in the Files top border goes to the parent directory. The path
+label has a white background; the right-hand `< >` navigate path history.

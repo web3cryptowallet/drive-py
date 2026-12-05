@@ -862,6 +862,45 @@ class DatabaseLockWaitView:
         self.app.create_background_task(poll())
 
 
+# DISPLAY THE CURRENT ROUTE AND CLICKABLE HISTORY CONTROLS [
+class PathBarControl(UIControl):
+    def __init__(self, browser):
+        self.browser = browser
+        self.width = 0
+
+    def create_content(self, width, height):
+        self.width = width
+        browser = self.browser
+        route = browser.vfs.cwd.info.get('_navigation_path', browser.vfs.pwd())
+        text = '/' if route == '/' else browser.display_path(route)
+        available = max(0, width - 7)
+        if get_cwidth(text) > available:
+            text = '.' * min(3, available) + text[filename_end(text, max(0, available - 3)):]
+        fragments = [('class:frame.border', '<─'[:width]),
+                     ('fg:#000000 bg:#ffffff', text),
+                     ('class:frame.border', '─' * max(0, available - get_cwidth(text))),
+                     ('class:frame.border', '─<─>─'[-min(5, max(0, width - 2)):] if width > 2 else '')]
+        return UIContent(get_line=lambda _: fragments, line_count=1, show_cursor=False)
+
+    def mouse_handler(self, event):
+        if event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+            if event.position.x == 0:
+                self.browser.parent()
+            elif event.position.x == self.width - 4:
+                self.browser.navigate_history(-1)
+            elif event.position.x == self.width - 2:
+                self.browser.navigate_history(1)
+class PathBorderFrame(Frame):
+    """Place the current path and history controls directly in the top border."""
+    def __init__(self, browser, body, **kwargs):
+        super().__init__(body, **kwargs)
+        self.container.children[0] = VSplit([
+            Window(width=1, height=1, char='┌', style='class:frame.border'),
+            Window(PathBarControl(browser), height=1),
+            Window(width=1, height=1, char='┐', style='class:frame.border'),
+        ], height=1)
+# DISPLAY THE CURRENT ROUTE AND CLICKABLE HISTORY CONTROLS ]
+
 class FilesControl(UIControl):
     # INITIALIZE FILES CONTROL [
     def __init__(self, browser, header=False):
@@ -1266,6 +1305,9 @@ class DriveBrowser:
         }) for theme in THEMES]
         self.rows = []
         self.history = []
+        self.path_history = []
+        self.path_history_index = -1
+        self.restoring_path_history = False
         from vfs.action_history import ActionHistory
         self.action_history = ActionHistory(HISTORY_PATH)
         self.play_history_entry = None
@@ -1438,6 +1480,8 @@ class DriveBrowser:
             isinstance(self.screen_stack[-1][0], BookmarksView)) and bool(self.video_path) and
             not (self.screen_stack and (self.app.layout.has_focus(self.screen_stack[-1][0].path) or
                                        self.app.layout.has_focus(self.screen_stack[-1][0].number)))))(lambda event: self.toggle_playback())
+        bind(['['], lambda event: self.navigate_history(-1), eager=True)
+        bind([']'], lambda event: self.navigate_history(1), eager=True)
         bind(['~'], lambda event: self.go_path(os.path.expanduser('~')), eager=True)
         bind(['/'], lambda event: self.push(PathCommandView(self)), eager=True)
         bind(['c-s'], lambda event: self.push(FilenameSearchView(self)), filter=files_focused, eager=True)
@@ -1517,7 +1561,7 @@ class DriveBrowser:
         layout = HSplit([
             Window(TitleControl(self), height=1, style='class:header'),
             VSplit([
-                Frame(VSplit([
+                PathBorderFrame(self, VSplit([
                     Window(width=1),
                     HSplit([
                         Window(FilesControl(self, header=True), height=1,
@@ -3131,6 +3175,7 @@ class DriveBrowser:
     # REFRESH FILE ROWS AND PRESERVE THE CURRENT SELECTION [
 
     def refresh(self, target=None, *, update_info=True, _entries=None, _infos=None):
+        self.record_path_history()
         changing_directory = self.expansion_cwd != self.vfs.pwd()
         notice = self.begin_working('Working… loading folder') if changing_directory else None
         try:
@@ -3725,6 +3770,41 @@ class DriveBrowser:
         self.app.create_background_task(launch())
 
     # NAVIGATE TO THE PARENT AND RESTORE CHILD SELECTION [
+    # TRACK LOGICAL DIRECTORY VISITS AND SKIP UNAVAILABLE HISTORY PATHS [
+    def record_path_history(self):
+        if self.restoring_path_history:
+            return
+        route = self.vfs.cwd.info.get('_navigation_path', self.vfs.pwd())
+        if self.path_history_index >= 0 and self.path_history[self.path_history_index] == route:
+            return
+        del self.path_history[self.path_history_index + 1:]
+        self.path_history.append(route)
+        self.path_history_index = len(self.path_history) - 1
+
+    def navigate_history(self, step):
+        index = self.path_history_index + step
+        skipped = []
+        while 0 <= index < len(self.path_history):
+            path = self.path_history[index]
+            node = self.vfs.get_from_path(path)
+            if node is not None and node.is_dir and (path == '/' or os.path.isdir(self.original_path(path))):
+                self.path_history_index = index
+                self.vfs.cwd = node
+                self.history.clear()
+                self.action_history.add('chdir', self.vfs.pwd())
+                self.restoring_path_history = True
+                try:
+                    self.refresh()
+                finally:
+                    self.restoring_path_history = False
+                self.app.layout.focus(self.control)
+                break
+            skipped.append(path)
+            index += step
+        if skipped:
+            self.show_notification('Unavailable paths skipped: ' + self.display_path(skipped[0]) +
+                                   (' … ' + self.display_path(skipped[-1]) if len(skipped) > 1 else ''))
+    # TRACK LOGICAL DIRECTORY VISITS AND SKIP UNAVAILABLE HISTORY PATHS ]
     def parent(self):
         if self.vfs.get('..') is None:
             return
@@ -4712,6 +4792,7 @@ def main_help(display_mode):
         '[#ff8800]y[/#ff8800]: Toggle automatic quick view on file selection (default off)',
         '[#ff8800]i[/#ff8800]: Toggle image previews, including the logo (default on)',
         '[#ff8800]Esc / Backspace[/#ff8800] (main view): Go to parent directory',
+        '[#ff8800][ / ][/#ff8800]: Back / forward path history (also clickable < > above files); unavailable paths are skipped',
         '[#ff8800]Tab / Shift+Tab[/#ff8800]: Focus next/previous pane or media control',
         '[#ff8800]Ctrl+Y[/#ff8800]: Copy info panel text to clipboard',
         '[#ff8800]Ctrl+X[/#ff8800]: Copy selected absolute local path',
@@ -5598,10 +5679,11 @@ class RemoveDBConfirmView(PTScreen):
         self.paths = tuple(paths)
         self.question = f'Remove {len(self.paths)} items from db?'
         self.disk = disk
-        self.remove_now = Checkbox('Remove file now', checked=True)
+        self.remove_now = Checkbox('Remove file now (off is add to apply list)', checked=True)
         self.remove_db = Checkbox('Remove from db', checked=True)
         for checkbox in (self.remove_now, self.remove_db):
             checkbox.show_scrollbar = False
+            checkbox.window.height = Dimension.exact(1)
         cancel = Button('Cancel', handler=self.close)
         remove = Button('Remove', handler=self.confirm)
         self.focus = remove
@@ -5614,17 +5696,19 @@ class RemoveDBConfirmView(PTScreen):
         self.bind(['right', 'tab', 'down'], lambda: navigate(1), eager=True)
         self.bind(['left', 's-tab', 'up'], lambda: navigate(-1), eager=True)
         if disk:
-            self.question = f'Remove {len(self.paths)} items?'
-        options = [self.remove_now, Window(FormattedTextControl('Off: add to apply list'), height=1), self.remove_db] if disk else []
+            self.question = f'Remove {len(self.paths)} files'
+        content_width = 54 if disk else 30
+        dialog_width = content_width + 4
+        options = [self.remove_now, self.remove_db, Window(height=1)] if disk else []
         dialog = Frame(Box(HSplit([
             *options,
-            Window(FormattedTextControl(self.question), height=1, width=30, align=WindowAlign.CENTER),
+            Window(FormattedTextControl(self.question), height=1, width=content_width, align=WindowAlign.CENTER),
             Window(height=1),
-            VSplit([remove, cancel], align=HorizontalAlign.CENTER, height=1, width=30),
-        ], width=30), padding=1, width=32), style='fg:#ffffff bg:#cc0000', key_bindings=self.keys,
-            modal=True, width=34, height=10 if disk else 7)
+            VSplit([remove, cancel], align=HorizontalAlign.CENTER, height=1, width=content_width),
+        ], width=content_width), padding=1, width=content_width + 2), style='fg:#ffffff bg:#cc0000', key_bindings=self.keys,
+            modal=True, width=dialog_width, height=10 if disk else 7)
         self.container = FloatContainer(browser.app.layout.container, floats=[
-            Float(content=dialog, width=34, height=10 if disk else 7)])
+            Float(content=dialog, width=dialog_width, height=10 if disk else 7)])
 
     def confirm(self):
         if not self.browser.screen_stack or self.browser.screen_stack[-1][0] is not self:

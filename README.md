@@ -304,4 +304,9 @@ Click for database, lock-file, other PID and lock-state details. Startup continu
 when released; q/F10 cancels. This instance's own lock is hidden.
 See [file controls and lock details](FEATURE-file-controls.md).
 
+Path navigation: `[` / `]` go back/forward through visited directories. Click the
+right-aligned `< >` in the file table’s top border for the same actions. The path row keeps
+the ending of long paths (`...pathend`). Unavailable history paths are skipped
+with one notification per navigation action. See [FEATURE-path-history.md](FEATURE-path-history.md).
+
 *AI-Independet code. Created through human work*
