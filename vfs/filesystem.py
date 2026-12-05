@@ -173,6 +173,12 @@ class VirtualFS:
         if node is not None:
             return node
         path = parent.id + '/' + name
+        if parent.id == '' and name in aliases and aliases[name] != '0':
+            # Configured drives are navigation roots even before their first scan
+            # and while detached. Do not insert these placeholders into storage.
+            return self._local_node(path, '') or VFSNode(
+                path, name, True, parent_id='',
+                info={'path': path, 'hashinfo': None, 'status': 'new'})
         catalog = self._catalog_for_local_path(path, catalog_lookup=catalog_lookup,
                                                 catalog_root=catalog_root)
         if catalog is not None:
@@ -278,6 +284,10 @@ class VirtualFS:
             except OSError:
                 pass
         else:
+            for alias, local in aliases.items():
+                if local != '0' and alias not in children:
+                    children[alias] = self._child(node, alias, catalog_lookup=lookup,
+                                                  catalog_root=catalog_root)
             for child in self._local_nodes.values():
                 if (child.parent_id == '' and child.name not in children
                         and child.name in (*aliases, '~:', '~0:')):

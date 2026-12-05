@@ -20,6 +20,183 @@ spec.loader.exec_module(tui)
 
 
 class FileControlsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_dialog_borders_align_and_width_fits_content(self):
+        with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
+            root = Path(directory)
+            with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                browser = tui.DriveBrowser(VirtualFS({'files': {}}), path=directory,
+                                           input=pipe, output=DummyOutput())
+            bound = {tuple(getattr(key, 'value', key) for key in binding.keys)
+                     for binding in browser.app.key_bindings.bindings}
+            self.assertIn(('c-delete',), bound)
+            task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+            try:
+                await asyncio.sleep(.05)
+                for view in (tui.QueueRemoveConfirmView(browser, ('/a',)),
+                             tui.RemoveDBConfirmView(browser, ('/a',), disk=True),
+                             tui.RemoveDBConfirmView(browser, ('/a',))):
+                    browser.push(view)
+                    await asyncio.sleep(.05)
+                    screen = browser.app.renderer.last_rendered_screen
+                    size = browser.app.output.get_size()
+                    lines = [''.join(screen.data_buffer[y][x].char for x in range(size.columns))
+                             for y in range(size.rows)]
+                    top = next(y for y, line in enumerate(lines) if '┌' in line and 'Delete' in line)
+                    left, right = lines[top].index('┌'), lines[top].index('┐')
+                    bottom = next(y for y in range(top + 1, len(lines)) if lines[y][left] == '└')
+                    self.assertEqual(lines[bottom][right], '┘')
+                    for line in lines[top + 1:bottom]:
+                        self.assertIn((line[left], line[right]), [('│', '│'), ('├', '┤')], line)
+                    shadow = screen.data_buffer[bottom + 1][right + 2]
+                    self.assertIn('class:delete-shadow', shadow.style)
+                    for x in (right + 2, right + 3):
+                        cell = screen.data_buffer[top + 1][x]
+                        for style in browser.styles:
+                            attrs = style.get_attrs_for_style_str(cell.style)
+                            self.assertEqual(attrs.bgcolor, '171421')
+                            self.assertEqual(attrs.color, '5e5c64')
+                    self.assertFalse(any(not line[left + 1:right].strip()
+                                         for line in lines[top + 1:bottom]))
+                    self.assertIn('fg:#ffff55', screen.data_buffer[top][lines[top].index('Delete')].style)
+                    self.assertTrue(any('[ Cancel ]' in line for line in lines[top:bottom]))
+                    # Resolve actual fragment styles: button.arrow/text can
+                    # otherwise override the focused parent window palette.
+                    if isinstance(view, tui.RemoveDBConfirmView):
+                        focused = next(line for line in lines[top:bottom] if '[ Remove ]' in line)
+                        y = lines.index(focused)
+                        start = focused.index('[ Remove ]')
+                        for x in range(start, start + len('[ Remove ]')):
+                            for style in browser.styles:
+                                attrs = style.get_attrs_for_style_str(screen.data_buffer[y][x].style)
+                                self.assertEqual(attrs.bgcolor, 'ffffff')
+                                self.assertEqual(attrs.color, '111111')
+                    if isinstance(view, tui.RemoveDBConfirmView) and view.disk:
+                        option = next(line for line in lines if 'Remove file now' in line)
+                        self.assertEqual(option[left + 1:right].rstrip().endswith('list)'), True)
+                        self.assertEqual(len(option[left + 1:right]) - len(option[left + 1:right].rstrip()), 1)
+                    view.close()
+            finally:
+                browser.app.exit()
+                await task
+
+    async def test_ctrl_delete_keyboard_confirmation_and_escape_stops_progress(self):
+        from threading import Event
+        with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
+            root = Path(directory)
+            (root / 'folder').mkdir()
+            entered, release = Event(), Event()
+            with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                browser = tui.DriveBrowser(VirtualFS({'files': {}}), path=directory,
+                                           input=pipe, output=DummyOutput())
+            browser.refresh('folder', update_info=False)
+            app_task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+
+            async def until(predicate):
+                for _ in range(200):
+                    if predicate():
+                        return
+                    await asyncio.sleep(.01)
+                self.fail('Queue dialog keyboard action did not complete')
+
+            def slow_listing(path):
+                entered.set()
+                release.wait(3)
+                return '/fake/folder'
+
+            try:
+                await asyncio.sleep(.04)
+                pipe.send_text('\x1b[3;5~')
+                await until(lambda: bool(browser.screen_stack))
+                dialog = browser.screen_stack[-1][0]
+                self.assertIsInstance(dialog, tui.QueueRemoveConfirmView)
+                self.assertTrue(dialog.delete_files.checked)
+                self.assertTrue(dialog.delete_duplicates.checked)
+                self.assertTrue(browser.app.layout.has_focus(dialog.submit))
+                # Disable selected roots, retaining duplicate traversal for cancellation.
+                dialog.delete_files.checked = False
+                with patch.object(tui.os.path, 'realpath', side_effect=slow_listing):
+                    pipe.send_text('\r')
+                    await until(entered.is_set)
+                    pipe.send_text('\x1b')
+                    await until(lambda: dialog.cancelled)
+                    self.assertTrue(dialog.running)
+                    release.set()
+                    await until(lambda: not dialog.running)
+                self.assertIn('Added 0 entries to db (cancelled)', dialog.message)
+                pipe.send_text('\r')
+                await until(lambda: not browser.screen_stack)
+                self.assertEqual(browser.actions, [])
+                pipe.send_text('\x1b[3;2~')
+                await asyncio.sleep(.08)
+                self.assertFalse(browser.screen_stack)
+                self.assertEqual(browser.actions, [])
+            finally:
+                release.set()
+                browser.app.exit()
+                await app_task
+
+    async def test_bulk_queue_confirmation_counts_and_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('a', 'b'):
+                (root / name).write_text('data')
+            browser = self.browser(root)
+            browser.scan_selection = {str(root / 'a'), str(root / 'b')}
+            browser.confirm_queue_remove()
+            dialog = browser.screen_stack[-1][0]
+            self.assertEqual(dialog.paths, (str(root / 'a'), str(root / 'b')))
+            self.assertFalse(dialog.delete_files.checked)
+            self.assertFalse(dialog.delete_duplicates.checked)
+            dialog.close()
+            self.assertEqual(browser.actions, [])
+            browser.confirm_queue_remove()
+            dialog = browser.screen_stack[-1][0]
+            dialog.delete_files.checked = True
+            browser.actions.append(('remove', str(root / 'a')))
+            dialog.confirm()
+            self.assertIn('Adding to queue...', dialog.message)
+            await dialog.task
+            self.assertEqual(dialog.added, 1)
+            self.assertIn('Added 1 entries to db', dialog.message)
+            self.assertTrue((root / 'a').exists())
+            self.assertTrue((root / 'b').exists())
+            dialog.close()
+            browser.actions.clear()
+            browser.confirm_queue_remove()
+            dialog = browser.screen_stack[-1][0]
+            dialog.delete_files.checked = True
+            dialog.confirm()
+            dialog.close()  # Escape's handler stops before the first addition.
+            await dialog.task
+            self.assertEqual(browser.actions, [])
+            self.assertIn('(cancelled)', dialog.message)
+            dialog.close()
+            await self.finish(browser)
+
+    async def test_bulk_queue_duplicates_only_and_directory_traversal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'folder').mkdir()
+            (root / 'folder' / 'source').write_text('data')
+            (root / 'duplicate').write_text('data')
+            browser = self.browser(root)
+            browser.refresh('folder', update_info=False)
+            browser.confirm_queue_remove()
+            dialog = browser.screen_stack[-1][0]
+            dialog.delete_duplicates.checked = True
+            node = browser.vfs.get_from_path(str(root / 'folder' / 'source'))
+            node.info['hashinfo'] = 'md5:same:4'
+            with patch.object(browser.vfs, 'get_from_path', wraps=browser.vfs.get_from_path) as lookup, \
+                    patch.object(browser.vfs, 'get_hash_dups', return_value={node.id, str(root / 'duplicate')}):
+                original = lookup._mock_wraps
+                lookup.side_effect = lambda path: node if path == node.id else original(path)
+                dialog.confirm()
+                await dialog.task
+            self.assertEqual(browser.actions, [('remove', str(root / 'duplicate'))])
+            self.assertEqual(dialog.added, 1)
+            dialog.close()
+            await self.finish(browser)
+
     def browser(self, root):
         with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
             return tui.DriveBrowser(VirtualFS({'files': {}}), path=str(root), input=DummyInput(), output=DummyOutput())

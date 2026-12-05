@@ -13,7 +13,7 @@ Uses the existing VFS, drive.load_log and optional config.sh drive mappings.
 Controls: arrows/PageUp/PageDown/Home/End, Enter to open, Escape/Backspace to
 parent (restores selection), Tab to scroll file info, n display mode, t theme,
 F5 refresh, q/Ctrl-C quit. h opens context help, s opens the live scanner/map,
-a opens Actions, Delete confirms removal, Shift+Delete queues descendants/duplicates,
+a opens Actions, Delete confirms removal, Ctrl+Delete confirms queued removal,
 and Ctrl+Y copies info using wl-copy/xclip/xsel or terminal OSC 52.
 Name is clipped before left-aligned Size/Dups; scrollbar is always present.
 Listing merges local files through VFS without promoting them to tracked data.
@@ -1302,6 +1302,19 @@ class DriveBrowser:
             'audio-play': '#bb66ff bold', 'bookmark': '#00ffff bold',
             'expanded-dir': 'bg:#707090', 'expanded-dir-name': '#e0b0ff bold',
             **theme,
+            'delete-popup': 'bg:#bd1823 fg:#ffffff noreverse',
+            'delete-popup button': 'bg:#bd1823 fg:#ffffff',
+            'delete-popup button.focused': 'bg:#ffffff fg:#111111 noreverse',
+            'delete-popup button.focused button.arrow': 'bg:#ffffff fg:#111111 noreverse',
+            'delete-popup button.focused button.text': 'bg:#ffffff fg:#111111 noreverse',
+            'delete-popup checkbox': 'bg:#bd1823 fg:#ffffff',
+            'delete-popup checkbox-selected': 'bg:#bd1823 fg:#ffffff',
+            'delete-popup checkbox-checked': 'bg:#bd1823 fg:#ffffff',
+            'delete-popup delete-checkbox-focused': 'bg:#ffffff fg:#111111 noreverse',
+            'delete-popup delete-checkbox-focused checkbox': 'bg:#ffffff fg:#111111 noreverse',
+            'delete-popup delete-checkbox-focused checkbox-selected': 'bg:#ffffff fg:#111111 noreverse',
+            'delete-popup delete-checkbox-focused checkbox-checked': 'bg:#ffffff fg:#111111 noreverse',
+            'shadow': 'bg:#111111 fg:#555555',
         }) for theme in THEMES]
         self.rows = []
         self.history = []
@@ -1499,7 +1512,7 @@ class DriveBrowser:
         bind(['R'], lambda event: self.reset_current_map())
         bind(['h'], lambda event: self.push(HelpView(self, 'File manager help', main_help(self.display_mode))))
         bind(['delete'], lambda event: self.trash_selected(disk=True))
-        bind(['s-delete'], lambda event: self.queue_remove(all_duplicates=True))
+        bind(['c-delete'], lambda event: self.confirm_queue_remove(all_checked=True))
         bind(['c-y'], lambda event: self.copy_info(), eager=True)
         bind(['c-o'], lambda event: self.open_default(), eager=True)
         bind(['c-x'], lambda event: self.copy_path(), eager=True)
@@ -4613,39 +4626,17 @@ class DriveBrowser:
         return None
     # SELECTED PATH FOR DRIVE BROWSER ]
     # QUEUE REMOVE FOR DRIVE BROWSER [
-    def queue_remove(self, all_duplicates=False):
-        path = self.selected_path()
-        if not path:
+    def confirm_queue_remove(self, *, all_checked=False):
+        if self.screen_stack:
             return
-        paths = [path]
-        if all_duplicates:
-            pending = [path]
-            visited = set()
-            files = 0
-            while pending and files < 100_000:
-                current = pending.pop()
-                node = self.vfs.get_from_path(current)
-                if node is None:
-                    continue
-                if node.is_dir:
-                    real = os.path.realpath(get_real_path(current))
-                    if real in visited or os.path.islink(get_real_path(current)):
-                        continue
-                    visited.add(real)
-                    children = self.vfs.list_nodes(node)
-                    paths.extend(child.id for child in children)
-                    pending.extend(child.id for child in children)
-                else:
-                    files += 1
-                    paths.extend(self.vfs.get_full_info(node).get('dups', []))
-        existing = set(self.actions)
-        for item in paths:
-            action = ('remove', item)
-            if action not in existing:
-                self.action_history.add('queue remove', item)
-                self.actions.append(action)
-                existing.add(action)
-        self.app.invalidate()
+        paths = tuple(sorted({row['node'].id for row in self.rows
+                              if row['name'] != '..' and row['node'].id in self.scan_selection}))
+        if not paths:
+            path = self.selected_path()
+            paths = (path,) if path else ()
+        if paths:
+            self.push(QueueRemoveConfirmView(self, paths, all_checked=all_checked))
+
     # QUEUE REMOVE FOR DRIVE BROWSER ]
     # COPY INFO FOR DRIVE BROWSER [
     def copy_info(self):
@@ -4829,7 +4820,7 @@ def main_help(display_mode):
         'Delete permanently removes marked archive entries (or the cursor entry); Ctrl+Delete clears all D entries including hidden results. Disk files and active duplicates remain untouched.',
         '', '[bold]Removal queue[/bold]',
         '[#ff8800]Delete[/#ff8800]: Confirm selected items: remove file now and/or remove from db; uncheck now to queue for Apply',
-        '[#ff8800]Shift+Delete[/#ff8800]: Queue file and all duplicates for removal',
+        '[#ff8800]Ctrl+Delete[/#ff8800]: Confirm queued removal; both file/duplicate options checked and Add to queue focused; Escape stops additions',
         '[#ff8800]a[/#ff8800]: Open Actions to review operations',
         'In Actions: [#ff8800]x[/#ff8800] clears the queue; [#ff8800]e[/#ff8800] exports actions/action*.sh',
         'Use the Apply button to apply queued operations',
@@ -5669,6 +5660,198 @@ class BookmarksView(PTScreen):
         self.browser.go_bookmark(index)
     # CHOOSE BOOKMARKS VIEW ]
 # EDIT BOOKMARK TARGETS AND PREVIEW SELECTED FILES ]
+def delete_popup(browser, title, body, buttons, content_width, keys):
+    """Shared compact removal panel with an inset border and offset shadow."""
+    from prompt_toolkit.layout.containers import HorizontalAlign
+
+    inner_width = content_width + 2
+    width = inner_width + 4
+    label = ' ' + title + ' '
+    remaining = max(0, inner_width - len(label))
+    top = [('fg:#ffffff', '┌' + '─' * (remaining // 2)),
+           ('fg:#ffff55', label),
+           ('fg:#ffffff', '─' * (remaining - remaining // 2) + '┐')]
+
+    def bordered(content):
+        return VSplit([
+            Window(width=1, char='│'),
+            Box(content, padding=0, padding_left=1, padding_right=1,
+                width=inner_width),
+            Window(width=1, char='│'),
+        ], width=inner_width + 2)
+
+    for button in buttons:
+        button.left_symbol, button.right_symbol = '[ ', ' ]'
+        button.width = max(10, len(button.text) + 4)
+        button.window.width = Dimension.exact(button.width)
+    panel = HSplit([
+        Window(FormattedTextControl(top), height=1),
+        bordered(body),
+        Window(FormattedTextControl('├' + '─' * inner_width + '┤'), height=1),
+        bordered(VSplit(buttons, align=HorizontalAlign.CENTER, padding=1,
+                        height=1, width=content_width)),
+        Window(FormattedTextControl('└' + '─' * inner_width + '┘'), height=1),
+    ], width=inner_width + 2)
+    dialog = Box(panel, padding=1, padding_top=0, padding_bottom=0, width=width,
+                 style='class:delete-popup', key_bindings=keys, modal=True)
+    dialog.container.key_bindings = keys
+    # Match the reference's purple-gray shadow and muted underlying text.
+    class ShadowTint(Window):
+        def _apply_style(self, screen, write_position, parent_style):
+            # Apply after the file-list styles so their background cannot win.
+            screen.fill_area(write_position,
+                             style='class:delete-shadow bg:#171421 fg:#5e5c64', after=True)
+
+    shadowed = FloatContainer(dialog, floats=[
+        Float(left=2, right=-2, bottom=-1, height=1, transparent=True,
+              content=ShadowTint()),
+        Float(top=1, bottom=-1, right=-2, width=2, transparent=True,
+              content=ShadowTint()),
+    ])
+    return FloatContainer(browser.app.layout.container,
+                          floats=[Float(content=shadowed, width=width)])
+
+
+class QueueRemoveConfirmView(PTScreen):
+    overlay = True
+
+    def __init__(self, browser, paths, *, all_checked=False):
+        from prompt_toolkit.layout.containers import HorizontalAlign
+        super().__init__(browser)
+        self.paths = tuple(paths)
+        self.delete_files = Checkbox(f'Delete {len(paths)} files', checked=all_checked)
+        self.delete_duplicates = Checkbox('Delete all duplicates', checked=all_checked)
+        for option in (self.delete_files, self.delete_duplicates):
+            option.show_scrollbar = False
+            option.window.height = Dimension.exact(1)
+            option.window.style = lambda option=option: (
+                'class:delete-checkbox-focused' if browser.app.layout.has_focus(option) else '')
+        self.running = False
+        self.cancelled = False
+        self.added = 0
+        self.task = None
+        self.message = ''
+        self.status = FormattedTextControl(lambda: self.message, focusable=True)
+        self.submit = Button('Add to queue', handler=self.confirm)
+        cancel = Button('Cancel', handler=self.close)
+        self.focus = self.submit if all_checked else self.delete_files
+        controls = [self.delete_files, self.delete_duplicates, self.submit, cancel]
+
+        def navigate(step):
+            if self.task is not None:
+                return
+            index = next((i for i, control in enumerate(controls)
+                          if browser.app.layout.has_focus(control)), 0)
+            browser.app.layout.focus(controls[(index + step) % len(controls)])
+
+        self.bind(['tab', 'right', 'down'], lambda: navigate(1), eager=True)
+        self.bind(['s-tab', 'left', 'up'], lambda: navigate(-1), eager=True)
+        self.bind(['escape'], self.close, eager=True)
+        self.bind(['enter'], self.finish_or_confirm,
+                  filter=Condition(lambda: browser.app.layout.has_focus(self.status)))
+        content_width = max(36, len(f'Added {len(paths)} entries to db (cancelled)'))
+        choices = ConditionalContainer(HSplit([
+            self.delete_files, self.delete_duplicates,
+        ], width=content_width), filter=Condition(lambda: self.task is None))
+        progress = ConditionalContainer(Window(self.status, height=2, width=content_width),
+                                        filter=Condition(lambda: self.task is not None))
+        self.container = delete_popup(browser, 'Delete multiple entries (queued)',
+                                      HSplit([choices, progress], width=content_width),
+                                      [self.submit, cancel], content_width, self.keys)
+
+    def finish_or_confirm(self):
+        if not self.running:
+            self.close()
+
+    def confirm(self):
+        if self.task is not None or not (self.delete_files.checked or self.delete_duplicates.checked):
+            return
+        self.running = True
+        self.message = 'Adding to queue...\nEscape: stop'
+        self.task = self.browser.app.create_background_task(self.enqueue())
+        self.browser.app.layout.focus(self.status)
+        self.invalidate()
+
+    def close(self):
+        if self.running:
+            self.cancelled = True
+            self.message = 'Stopping queue additions...'
+            self.invalidate()
+        else:
+            super().close()
+
+    async def enqueue(self):
+        browser = self.browser
+        existing = set(browser.actions)
+        selected = set(self.paths)
+
+        async def add(path):
+            await asyncio.sleep(0)
+            if self.cancelled:
+                return
+            action = ('remove', path)
+            if action not in existing:
+                browser.action_history.add('queue remove', path)
+                browser.actions.append(action)
+                existing.add(action)
+                self.added += 1
+                self.message = f'Adding to queue... {self.added}\nEscape: stop'
+                self.invalidate()
+
+        try:
+            # Let the progress popup paint before starting traversal.
+            await asyncio.sleep(.01)
+            if self.delete_files.checked:
+                for path in self.paths:
+                    if self.cancelled:
+                        break
+                    await add(path)
+            pending = list(self.paths) if self.delete_duplicates.checked else []
+            visited = set()
+            while pending and not self.cancelled:
+                await asyncio.sleep(.001)
+                path = pending.pop()
+                node = browser.vfs.get_from_path(path)
+                if node is None:
+                    continue
+                if node.is_dir:
+                    local = get_real_path(path)
+                    real, symlink = await background_call(
+                        lambda: (os.path.realpath(local), os.path.islink(local)))
+                    if real in visited or symlink or self.cancelled:
+                        continue
+                    visited.add(real)
+                    # Keep SQLite reads on their owning thread; move disk listing off it.
+                    from copy import copy
+                    from types import SimpleNamespace
+                    snapshot = copy(browser.vfs)
+                    children = list(browser.vfs.db.get_children(node))
+                    root = browser.vfs.db.get_root()
+                    index = {child.name: child for child in children}
+                    snapshot.db = SimpleNamespace(
+                        get_children=lambda _: children, get_root=lambda: root,
+                        get_child=lambda parent, name: index.get(name) if parent.id == node.id else None)
+                    children = await background_call(snapshot.list_nodes, node)
+                    pending.extend(child.id for child in children)
+                else:
+                    file_hash = node.info.get('hashinfo')
+                    if file_hash:
+                        for duplicate in browser.vfs.get_hash_dups(file_hash):
+                            if self.cancelled:
+                                break
+                            if duplicate != path and duplicate not in selected:
+                                await add(duplicate)
+            self.message = f'Added {self.added} entries to db'
+            if self.cancelled:
+                self.message += ' (cancelled)'
+            self.message += '\nEnter / Escape: close'
+        except Exception as exc:
+            self.message = f'Added {self.added} entries to db\nError: {safe_text(str(exc))}'
+        finally:
+            self.running = False
+            self.invalidate()
+
+
 class RemoveDBConfirmView(PTScreen):
     # The backdrop already owns its notification/status/function-key rows.
     overlay = True
@@ -5684,6 +5867,8 @@ class RemoveDBConfirmView(PTScreen):
         for checkbox in (self.remove_now, self.remove_db):
             checkbox.show_scrollbar = False
             checkbox.window.height = Dimension.exact(1)
+            checkbox.window.style = lambda checkbox=checkbox: (
+                'class:delete-checkbox-focused' if browser.app.layout.has_focus(checkbox) else '')
         cancel = Button('Cancel', handler=self.close)
         remove = Button('Remove', handler=self.confirm)
         self.focus = remove
@@ -5697,18 +5882,14 @@ class RemoveDBConfirmView(PTScreen):
         self.bind(['left', 's-tab', 'up'], lambda: navigate(-1), eager=True)
         if disk:
             self.question = f'Remove {len(self.paths)} files'
-        content_width = 54 if disk else 30
-        dialog_width = content_width + 4
-        options = [self.remove_now, self.remove_db, Window(height=1)] if disk else []
-        dialog = Frame(Box(HSplit([
+        content_width = len('Remove file now (off is add to apply list)') + 4 if disk else 30
+        options = [self.remove_now, self.remove_db] if disk else []
+        body = HSplit([
             *options,
             Window(FormattedTextControl(self.question), height=1, width=content_width, align=WindowAlign.CENTER),
-            Window(height=1),
-            VSplit([remove, cancel], align=HorizontalAlign.CENTER, height=1, width=content_width),
-        ], width=content_width), padding=1, width=content_width + 2), style='fg:#ffffff bg:#cc0000', key_bindings=self.keys,
-            modal=True, width=dialog_width, height=10 if disk else 7)
-        self.container = FloatContainer(browser.app.layout.container, floats=[
-            Float(content=dialog, width=dialog_width, height=10 if disk else 7)])
+        ], width=content_width)
+        self.container = delete_popup(browser, 'Delete files' if disk else 'Delete from db',
+                                      body, [remove, cancel], content_width, self.keys)
 
     def confirm(self):
         if not self.browser.screen_stack or self.browser.screen_stack[-1][0] is not self:

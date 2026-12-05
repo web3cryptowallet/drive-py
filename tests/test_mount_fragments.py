@@ -13,6 +13,16 @@ from vfs.mounts import fragment_map, mounted_drives
 
 
 class MountFragmentTests(unittest.TestCase):
+    def test_configured_offline_routes_match_mounted_routes(self):
+        settings = {'db_fragments_auto': True, 'db_dir': 'catalog'}
+        with patch('vfs.mounts.aliases', {'offline': '/mnt/absent', 'disabled': '0'}), \
+                patch('vfs.mounts.prefixes', {
+                    '/source': {'alias': 'other', 'local': '/mnt/other-absent'}}), \
+                patch('vfs.mounts.disabled_prefixes', {}):
+            offline = fragment_map(settings, [])
+            self.assertEqual(set(offline), {'/offline', '/other'})
+            self.assertEqual(offline, fragment_map(settings, ['/mnt/absent', '/mnt/other-absent']))
+
     def test_mountinfo_filters_and_decodes(self):
         lines = [
             '1 0 8:1 / / rw - ext4 /dev/sda1 rw',

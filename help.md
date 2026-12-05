@@ -486,7 +486,12 @@ entries in Files without changing scan exclusions.
 table, leaving disk contents untouched. **d** opens that archive. Active scans are
 stopped first, and trashed paths stay excluded from later scans so they are not
 immediately re-added. Restore/purge UI is deferred; metadata is retained.
-`Delete` opens the selection removal dialog (both options checked); uncheck Remove file now to queue for Apply. `Shift+Delete` queues descendants/duplicates.
+`Delete` opens the selection removal dialog (both options checked); uncheck Remove file now to queue for Apply.
+`Ctrl+Delete` opens **Delete multiple entries (queued)** for marks or the cursor.
+Both **Delete N files** and **Delete all duplicates** start checked, with
+**Add to queue** focused. Adjust options, then choose **Add to queue**. Escape stops further additions; the completion count
+excludes entries already queued. Completed additions remain for Actions/Apply.
+See [bulk queue details](FEATURE-queued-delete.md).
 See [database trash](FEATURE-database-trash.md) for storage and validation details.
 
 Player **🔊 / 🔇** toggles sound without stopping playback. It also works before

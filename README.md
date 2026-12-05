@@ -44,6 +44,12 @@ The bottom Configured drives section includes alias totals even without fragment
 Esc or F7 closes. `o` toggles one/all expansion depth.
 See [mapping controls](FEATURE-drive-mappings.md).
 
+Ctrl+Delete opens **Delete multiple entries (queued)** for marked entries (or the
+cursor item), with both options checked and Add to queue focused. Progress supports
+Escape to stop; completed additions remain in Actions for Apply. See
+[bulk removal queue](FEATURE-queued-delete.md). Removal confirmations share
+compact red panels with white borders, gold titles, centered buttons and shadows.
+
 Ctrl+D resets scan information for selected files still on disk; they remain
 orange until rescanned with `s`. SQLite cleanup avoids decoding unrelated saved
 scan payloads. See [database reset details](FEATURE-database-trash.md).
@@ -53,7 +59,11 @@ section of `config.sh` to choose the SQLite directory and filename. Relative
 directories use the launch working directory; empty means that directory.
 `~` and symlink directories are supported. Changing the setting does not move existing data. See
 [database path configuration](FEATURE-database-path.md).
-Set `"db_fragments_auto": true` to build fragment routes from Linux mounted drives.
+Set `"db_fragments_auto": true` to build fragment routes from Linux mounted drives and enabled configured aliases,
+including offline drives. CLI previews and F7 share this map; offline F7 paths are red.
+The virtual `/` listing also shows enabled configured aliases before scanning or
+visiting them. Renaming an alias does not rename saved catalog records; old
+catalog roots remain visible.
 Preview with `./run.sh --map-fragments`; add `--fragment-stats` for a slower
 read-only count of files and bytes that need to move (`files_to_move`,
 `bytes_to_move`), alongside total files/bytes per planned fragment. Activate new routes with

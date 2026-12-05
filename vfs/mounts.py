@@ -40,21 +40,29 @@ def fragment_map(settings, mounts=None):
         mounts = mounted_drives()
     directory = Path(database_path(settings)).parent / 'fragments'
     routes = {}
+    candidates = [(alias, os.path.realpath(os.path.expanduser(local)))
+                  for alias, local in aliases.items() if local != '0']
+    candidates += [(entry['alias'], os.path.realpath(os.path.expanduser(entry['local'])))
+                   for source, entry in prefixes.items() if entry['local'] != '0'
+                   and not any(source == p or source.startswith(p.rstrip('/') + '/')
+                               for p in disabled_prefixes)]
+    configured = {'/' + alias.strip('/') for alias, local in candidates
+                  if not any(local == p or local.startswith(p.rstrip('/') + '/')
+                             for p in disabled_prefixes)}
+    discovered = set()
     for mount in sorted(set(mounts)):
         physical = os.path.realpath(mount)
         if any(mount == p or mount.startswith(p.rstrip('/') + '/')
                for p in disabled_prefixes):
             continue
-        candidates = [(alias, os.path.realpath(os.path.expanduser(local)))
-                      for alias, local in aliases.items() if local != '0']
-        candidates += [(entry['alias'], os.path.realpath(os.path.expanduser(entry['local'])))
-                       for entry in prefixes.values() if entry['local'] != '0']
         prefix = mount
         for alias, local in sorted(candidates, key=lambda item: (-len(item[1]), item[0])):
             if physical == local or physical.startswith(local.rstrip('/') + '/'):
                 prefix = '/' + alias.strip('/') + physical[len(local):]
                 break
         prefix = '/' + prefix.strip('/')
+        discovered.add(prefix)
+    for prefix in sorted(configured | discovered):
         if prefix == '/':
             continue
         digest = hashlib.sha256(prefix.encode()).hexdigest()[:16]

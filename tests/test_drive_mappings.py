@@ -17,6 +17,20 @@ spec.loader.exec_module(tui)
 
 
 class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
+    def test_root_lists_new_configured_alias_without_visiting_or_scanning(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(tui.aliases, {'USER': directory, 'offline': directory + '/absent'}, clear=True), \
+                patch.dict(tui.prefixes, {}, clear=True):
+            fs = VirtualFS({'files': {'/root/saved': {'md5:saved:7'}}})
+            children = {node.name: node for node in fs.list_nodes(fs.db.get_root())}
+            self.assertIn('USER', children)
+            self.assertIn('offline', children)
+            self.assertIn('root', children)  # Saved records survive a config rename.
+            self.assertEqual(children['USER'].id, '/USER')
+            self.assertTrue(children['offline'].is_dir)
+            self.assertIsNone(fs.db.get_child(fs.db.get_root(), 'USER'))
+            self.assertEqual(fs.get_from_path('/offline').id, '/offline')
+
     async def test_f7_opens_loaded_mappings_and_closes(self):
         with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe, \
                 patch.dict(tui.aliases, {'disk': directory, 'offline': '0'}, clear=True), \
@@ -256,6 +270,30 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('offline : 2 files, 10.0 MB', refreshed)
                 finally:
                     fs.db.conn.close()
+
+    async def test_f7_auto_map_includes_offline_configured_drive(self):
+        from vfs.mounts import fragment_map
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(tui.aliases, {'offline': directory + '/absent'}, clear=True), \
+                patch.dict(tui.prefixes, {}, clear=True), \
+                patch.dict(tui.disabled_prefixes, {}, clear=True), \
+                patch.object(tui, 'HISTORY_PATH', Path(directory) / 'history.llog'):
+            main = directory + '/main.sqlite'
+            routes = fragment_map({'db_path': main, 'db_fragments_auto': True}, [])
+            fs = VirtualFS(None, 'sqlite', db_path=main, fragments=routes)
+            try:
+                browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
+                view = tui.DriveMappingsView(browser)
+                await view.load_fragment_stats()
+                text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+                self.assertIn('/offline → ' + routes['/offline'], text)
+                self.assertIn('/offline : 0/0, 0/0', text)
+                self.assertIn(('class:red bold class:literal', '/offline'),
+                              [part for row in view.lines for part in row])
+                self.assertFalse(Path(routes['/offline']).exists())
+                self.assertEqual(fs.db.fragment_routes(), {})
+            finally:
+                fs.db.conn.close()
 
     async def test_f7_includes_unactivated_planned_stats_without_creating_fragments(self):
         with tempfile.TemporaryDirectory() as directory:
