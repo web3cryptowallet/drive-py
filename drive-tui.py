@@ -8715,7 +8715,7 @@ def main():
     parser.add_argument('-refragment', '--refragment', action='store_true',
                         help='Activate configured path fragments and migrate stored data in batches')
     parser.add_argument('--fragment-stats', action='store_true',
-                        help='With --map-fragments, count files and bytes to move per planned fragment (slower)')
+                        help='With --map-fragments, count files/bytes to move; progress on stderr every 10 seconds')
     parser.add_argument('--map-fragments', action='store_true',
                         help='Print configured and auto-discovered fragment map as JSON, then exit')
     parser.add_argument('-export-livelog', '--export-livelog', metavar='DIR',
@@ -8740,7 +8740,10 @@ def main():
             from vfs.mounts import fragment_statistics
             import sqlite3
             try:
-                result = fragment_statistics(settings, args.fragments)
+                def fragment_progress(path, files, size):
+                    print(f'{safe_text(path)}\t{files}\t{format_size(size, 0).strip()}',
+                          file=sys.stderr, flush=True)
+                result = fragment_statistics(settings, args.fragments, progress=fragment_progress)
             except (OSError, ValueError, sqlite3.Error) as error:
                 parser.error(str(error))
         print(json.dumps(result, indent=2, sort_keys=True))

@@ -13,6 +13,25 @@ from vfs.mounts import fragment_map, mounted_drives
 
 
 class MountFragmentTests(unittest.TestCase):
+    def test_statistics_progress_every_ten_seconds_is_cumulative(self):
+        from vfs.mounts import fragment_statistics
+        with tempfile.TemporaryDirectory() as directory:
+            main = str(Path(directory) / 'main.sqlite')
+            db = FragmentedSQLiteDBAdapter(main)
+            for index in range(4):
+                db.add_scanned_file(f'/disk/file{index}', f'MD5:{index}', 3)
+            db.conn.close()
+            before = Path(main).read_bytes()
+            progress = []
+            with patch('vfs.mounts.time.monotonic', side_effect=[0, 9, 10, 19, 20]):
+                report = fragment_statistics({'db_path': main}, {},
+                                             progress=lambda *values: progress.append(values))
+            self.assertEqual([(files, size) for path, files, size in progress], [(2, 6), (4, 12)])
+            self.assertTrue(all(path.startswith('/disk/file') for path, _, _ in progress))
+            self.assertEqual(report['/']['files'], 4)
+            self.assertEqual(report['/']['bytes'], 12)
+            self.assertEqual(Path(main).read_bytes(), before)
+
     def test_configured_offline_routes_match_mounted_routes(self):
         settings = {'db_fragments_auto': True, 'db_dir': 'catalog'}
         with patch('vfs.mounts.aliases', {'offline': '/mnt/absent', 'disabled': '0'}), \
@@ -152,6 +171,21 @@ class MountFragmentTests(unittest.TestCase):
                                               'files_to_move': 1, 'bytes_to_move': 11})
             self.assertEqual(report['/empty']['files'], 0)
             self.assertFalse((root / 'disk.sqlite').exists())
+            # Accelerate only the report clock to exercise actual CLI streams.
+            code = '''import itertools, runpy, sys
+from unittest.mock import patch
+script = sys.argv.pop(1)
+sys.path.insert(0, str(__import__('pathlib').Path(script).parent))
+ticks = itertools.count(0, 10)
+with patch('vfs.mounts.time.monotonic', side_effect=lambda: next(ticks)):
+    runpy.run_path(script, run_name='__main__')
+'''
+            result = subprocess.run([sys.executable, '-c', code, *command[1:]],
+                                    cwd=root, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), report)
+            self.assertTrue(result.stderr.startswith('/disk/a\t1\t'), result.stderr)
+            self.assertIn('11', result.stderr)
 
     def test_move_counts_drop_after_partial_and_complete_migration(self):
         from vfs.mounts import fragment_statistics

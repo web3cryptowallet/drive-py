@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import time
 
 from .config import database_path
 from .paths import aliases, disabled_prefixes, prefixes
@@ -74,11 +75,13 @@ def fragment_map(settings, mounts=None):
     return routes
 
 
-def fragment_statistics(settings, routes):
+def fragment_statistics(settings, routes, *, progress=None):
     """Count planned totals and records whose physical database must change."""
     import sqlite3
     from contextlib import ExitStack, closing
     from .adapter.fragmented import catalog_path
+    scanned_files = scanned_bytes = 0
+    last_progress = time.monotonic() if progress is not None else 0
 
     def open_catalog(stack, filename):
         path = Path(filename).expanduser().resolve()
@@ -120,6 +123,13 @@ def fragment_statistics(settings, routes):
                     if source != targets[owner]:
                         report[owner]['files_to_move'] += 1
                         report[owner]['bytes_to_move'] += size or 0
+                    if progress is not None:
+                        scanned_files += 1
+                        scanned_bytes += size or 0
+                        now = time.monotonic()
+                        if now - last_progress >= 10:
+                            progress(identity, scanned_files, scanned_bytes)
+                            last_progress = now
         return report
 
 

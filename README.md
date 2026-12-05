@@ -68,6 +68,9 @@ Preview with `./run.sh --map-fragments`; add `--fragment-stats` for a slower
 read-only count of files and bytes that need to move (`files_to_move`,
 `bytes_to_move`), alongside total files/bytes per planned fragment. Activate new routes with
 `./run.sh -refragment`. Explicit fragment entries override generated routes.
+`./run-fragment-stats.sh` runs this report. Every 10 seconds of counting,
+progress writes `<path> <files scanned> <size scanned>` to stderr, with cumulative
+counts and readable size units. Final JSON stays on stdout.
 See [automatic drive fragments](FEATURE-auto-drive-fragments.md).
 Pass a directory to browse or `-d` to load scan logs:
 
