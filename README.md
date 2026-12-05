@@ -68,9 +68,10 @@ Preview with `./run.sh --map-fragments`; add `--fragment-stats` for a slower
 read-only count of files and bytes that need to move (`files_to_move`,
 `bytes_to_move`), alongside total files/bytes per planned fragment. Activate new routes with
 `./run.sh -refragment`. Explicit fragment entries override generated routes.
-`./run-fragment-stats.sh` runs this report. Every 10 seconds of counting,
+`./run-fragment-stats.sh` runs this report. Every 3 seconds of counting,
 progress writes `<path> <files scanned> <size scanned>` to stderr, with cumulative
-counts and readable size units. Final JSON stays on stdout.
+counts and readable size units. An initial `/ 0 0 bytes` line prints immediately
+before opening the catalog. Final JSON stays on stdout.
 See [automatic drive fragments](FEATURE-auto-drive-fragments.md).
 Pass a directory to browse or `-d` to load scan logs:
 
@@ -321,5 +322,9 @@ Path navigation: `[` / `]` go back/forward through visited directories. Click th
 right-aligned `< >` in the file table’s top border for the same actions. The path row keeps
 the ending of long paths (`...pathend`). Unavailable history paths are skipped
 with one notification per navigation action. See [FEATURE-path-history.md](FEATURE-path-history.md).
+
+`./copy-dir.sh SOURCE DESTINATION` copies with rsync and `.gitignore` exclusions,
+including `FEATURE*` documentation even when ignored. Ignored parent directories
+stay excluded. See [copy utility](FEATURE-copy-directory.md).
 
 *AI-Independet code. Created through human work*

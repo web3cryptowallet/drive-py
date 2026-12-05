@@ -13,7 +13,7 @@ from vfs.mounts import fragment_map, mounted_drives
 
 
 class MountFragmentTests(unittest.TestCase):
-    def test_statistics_progress_every_ten_seconds_is_cumulative(self):
+    def test_statistics_progress_every_three_seconds_is_cumulative(self):
         from vfs.mounts import fragment_statistics
         with tempfile.TemporaryDirectory() as directory:
             main = str(Path(directory) / 'main.sqlite')
@@ -23,11 +23,12 @@ class MountFragmentTests(unittest.TestCase):
             db.conn.close()
             before = Path(main).read_bytes()
             progress = []
-            with patch('vfs.mounts.time.monotonic', side_effect=[0, 9, 10, 19, 20]):
+            with patch('vfs.mounts.time.monotonic', side_effect=[0, 2, 3, 5, 6]):
                 report = fragment_statistics({'db_path': main}, {},
                                              progress=lambda *values: progress.append(values))
-            self.assertEqual([(files, size) for path, files, size in progress], [(2, 6), (4, 12)])
-            self.assertTrue(all(path.startswith('/disk/file') for path, _, _ in progress))
+            self.assertEqual(progress[0], ('/', 0, 0))
+            self.assertEqual([(files, size) for path, files, size in progress], [(0, 0), (2, 6), (4, 12)])
+            self.assertTrue(all(path.startswith('/disk/file') for path, _, _ in progress[1:]))
             self.assertEqual(report['/']['files'], 4)
             self.assertEqual(report['/']['bytes'], 12)
             self.assertEqual(Path(main).read_bytes(), before)
@@ -167,6 +168,7 @@ class MountFragmentTests(unittest.TestCase):
             result = subprocess.run(command, cwd=root, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
+            self.assertEqual(result.stderr, '/\t0\t0 bytes\n')
             self.assertEqual(report['/disk'], {'database': 'disk.sqlite', 'files': 1, 'bytes': 11,
                                               'files_to_move': 1, 'bytes_to_move': 11})
             self.assertEqual(report['/empty']['files'], 0)
@@ -176,7 +178,7 @@ class MountFragmentTests(unittest.TestCase):
 from unittest.mock import patch
 script = sys.argv.pop(1)
 sys.path.insert(0, str(__import__('pathlib').Path(script).parent))
-ticks = itertools.count(0, 10)
+ticks = itertools.count(0, 3)
 with patch('vfs.mounts.time.monotonic', side_effect=lambda: next(ticks)):
     runpy.run_path(script, run_name='__main__')
 '''
@@ -184,7 +186,7 @@ with patch('vfs.mounts.time.monotonic', side_effect=lambda: next(ticks)):
                                     cwd=root, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), report)
-            self.assertTrue(result.stderr.startswith('/disk/a\t1\t'), result.stderr)
+            self.assertTrue(result.stderr.startswith('/\t0\t0 bytes\n/disk/a\t1\t'), result.stderr)
             self.assertIn('11', result.stderr)
 
     def test_move_counts_drop_after_partial_and_complete_migration(self):

@@ -82,6 +82,8 @@ def fragment_statistics(settings, routes, *, progress=None):
     from .adapter.fragmented import catalog_path
     scanned_files = scanned_bytes = 0
     last_progress = time.monotonic() if progress is not None else 0
+    if progress is not None:
+        progress('/', 0, 0)
 
     def open_catalog(stack, filename):
         path = Path(filename).expanduser().resolve()
@@ -127,7 +129,7 @@ def fragment_statistics(settings, routes, *, progress=None):
                         scanned_files += 1
                         scanned_bytes += size or 0
                         now = time.monotonic()
-                        if now - last_progress >= 10:
+                        if now - last_progress >= 3:
                             progress(identity, scanned_files, scanned_bytes)
                             last_progress = now
         return report
