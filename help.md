@@ -777,6 +777,9 @@ Shift filename-scrolling shortcuts remain listed.
 
 ## Drive paths and fragment statistics
 
+In `MAP DRIVES`, unquoted `#` starts a comment; commented mappings are skipped.
+Quoted `#` characters remain part of paths.
+
 **F7** shows configured paths and built-in `@:`, `~0:/`, `:/` mappings, then
 a fragment map (`path → database`) and fragment statistics at the bottom:
 

@@ -51,6 +51,26 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                 browser.app.exit()
                 await task
 
+    def test_config_skips_commented_mappings(self):
+        from vfs.config import load_config
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(tui.aliases, {}, clear=True), \
+                patch.dict(tui.prefixes, {}, clear=True), \
+                patch.dict(tui.disabled_prefixes, {}, clear=True):
+            config = Path(directory) / 'config.sh'
+            config.write_text('''# MAP DRIVES [
+#/mnt/offline /absent skipped
+  #/mnt/disabled 0 skipped_disabled
+# a comment with an unmatched " quote
+/mnt/live /local live # trailing comment
+"/mnt/hash#source" "/local/hash#path" hash
+# MAP DRIVES ]
+''')
+            load_config(config)
+            self.assertEqual(tui.aliases, {'live': '/local', 'hash': '/local/hash#path'})
+            self.assertEqual(set(tui.prefixes), {'/mnt/live', '/mnt/hash#source'})
+            self.assertEqual(tui.disabled_prefixes, {})
+
     def test_empty_mappings(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(tui.aliases, {}, clear=True), patch.dict(tui.prefixes, {}, clear=True), \

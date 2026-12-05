@@ -16,7 +16,7 @@ def load_config(filename="config.sh"):
     mappings = log._tree._items.get('MAP DRIVES')
     if mappings is not None:
         for line in mappings._ss:
-            parts = shlex.split(line)
+            parts = shlex.split(line, comments=True)
             if len(parts) < 2:
                 continue
             prefix, local = parts[0], os.path.expanduser(parts[1])
