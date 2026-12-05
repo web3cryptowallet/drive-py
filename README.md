@@ -39,8 +39,11 @@ F7 shows drive paths and the fragment map (`path → database`), with statistics
 `path : files-to-move/files, bytes-to-move/bytes` (MB, GB, etc.). Statistics use
 the same report as `./run.sh --map-fragments --fragment-stats` and load in the
 background on every opening; last results are cached in SQLite and displayed while refreshing.
-Unavailable configured drives stay visible in red with saved catalog data.
-The bottom Configured drives section includes alias totals even without fragment routes.
+Discovered fragment paths are saved in a SQLite inventory and stay visible after
+unmount/restart. Fragment prefixes are green when their resolved drive path exists, red when
+missing. Database filenames independently show green if the SQLite file exists,
+red if missing. Configured aliases share the fragment rows;
+there is no separate Configured drives section.
 Esc or F7 closes. `o` toggles one/all expansion depth.
 See [mapping controls](FEATURE-drive-mappings.md).
 
@@ -60,7 +63,10 @@ directories use the launch working directory; empty means that directory.
 `~` and symlink directories are supported. Changing the setting does not move existing data. See
 [database path configuration](FEATURE-database-path.md).
 Set `"db_fragments_auto": true` to build fragment routes from Linux mounted drives and enabled configured aliases,
-including offline drives. CLI previews and F7 share this map; offline F7 paths are red.
+including offline drives. CLI previews and F7 share the saved map. F7 refreshes
+mount discovery when opened; top drive mappings show mount/path availability,
+while fragment prefixes show path presence and database filenames show SQLite-file
+presence independently.
 The virtual `/` listing also shows enabled configured aliases before scanning or
 visiting them. Renaming an alias does not rename saved catalog records; old
 catalog roots remain visible.
@@ -68,6 +74,9 @@ Preview with `./run.sh --map-fragments`; add `--fragment-stats` for a slower
 read-only count of files and bytes that need to move (`files_to_move`,
 `bytes_to_move`), alongside total files/bytes per planned fragment. Activate new routes with
 `./run.sh -refragment`. Explicit fragment entries override generated routes.
+Map discovery remembers proposals in an existing coordinator without creating or
+activating fragment files. Inventory metadata writes require a writable catalog;
+missing coordinator files are not created by CLI preview.
 `./run-fragment-stats.sh` runs this report. Every 3 seconds of counting,
 progress writes `<path> <files scanned> <size scanned>` to stderr, with cumulative
 counts and readable size units. An initial `/ 0 0 bytes` line prints immediately

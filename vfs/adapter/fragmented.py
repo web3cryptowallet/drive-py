@@ -52,7 +52,9 @@ class FragmentedSQLiteDBAdapter(SQLiteDBAdapter):
     # INITIALIZE FRAGMENTED SQLITE DBADAPTER [
     def __init__(self, db_path='drivevfs', fragments=None, refragment=False):
         super().__init__(db_path)
-        self.fragments_config = fragments or {}
+        from ..mounts import remember_fragment_map
+        self.fragments_config = remember_fragment_map({'db_path': db_path}, fragments or {},
+                                                      overrides=fragments or {})
         self.conn.execute('CREATE TABLE IF NOT EXISTS db_fragments (prefix TEXT PRIMARY KEY, filename TEXT NOT NULL UNIQUE)')
         self.conn.commit()
         saved = self.fragment_routes()

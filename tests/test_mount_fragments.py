@@ -13,6 +13,30 @@ from vfs.mounts import fragment_map, mounted_drives
 
 
 class MountFragmentTests(unittest.TestCase):
+    def test_inventory_retains_unmounted_proposals_and_custom_filenames(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('vfs.mounts.aliases', {}), patch('vfs.mounts.prefixes', {}), \
+                patch('vfs.mounts.disabled_prefixes', {}):
+            main = str(Path(directory) / 'main.sqlite')
+            db = FragmentedSQLiteDBAdapter(main)
+            db.conn.close()
+            settings = {'db_path': main, 'db_fragments_auto': True}
+            mounted = fragment_map(settings, ['/mnt/drive'])
+            self.assertEqual(fragment_map(settings, []), mounted)
+            self.assertFalse(Path(mounted['/mnt/drive']).exists())
+            custom = str(Path(directory) / 'custom.sqlite')
+            explicit = {**settings, 'db_fragments': {'/mnt/drive': custom}}
+            self.assertEqual(fragment_map(explicit, ['/mnt/drive'])['/mnt/drive'], custom)
+            self.assertEqual(fragment_map(settings, ['/mnt/drive'])['/mnt/drive'], custom)
+            db = FragmentedSQLiteDBAdapter(main)
+            try:
+                self.assertEqual(db.fragment_routes(), {})
+                self.assertEqual(db.fragments_config['/mnt/drive'], custom)
+                self.assertEqual(dict(db.conn.execute(
+                    'SELECT prefix,filename FROM fragment_map_inventory'))['/mnt/drive'], custom)
+            finally:
+                db.conn.close()
+
     def test_statistics_progress_every_three_seconds_is_cumulative(self):
         from vfs.mounts import fragment_statistics
         with tempfile.TemporaryDirectory() as directory:
@@ -79,7 +103,7 @@ class MountFragmentTests(unittest.TestCase):
 
     def test_opt_in_and_no_activation_until_requested(self):
         with patch('vfs.mounts.mounted_drives') as discover:
-            self.assertEqual(fragment_map({'db_fragments': {'/manual': 'manual.sqlite'}}),
+            self.assertEqual(fragment_map({'db_path': '/nonexistent/catalog.sqlite', 'db_fragments': {'/manual': 'manual.sqlite'}}),
                              {'/manual': 'manual.sqlite'})
             discover.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp, \

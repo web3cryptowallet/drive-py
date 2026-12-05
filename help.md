@@ -794,7 +794,7 @@ path : files-to-move/files, bytes-to-move/bytes
 ```
 
 The rows use the same read-only report as
-`./run.sh --map-fragments --fragment-stats`: saved SQL routes plus current startup
+`./run.sh --map-fragments --fragment-stats`: saved active routes plus remembered and current
 config/auto proposals, including `/` for the main database. Bytes use B/KB/MB/GB/
 TB/PB. Counts refer to catalog records; move counts identify records in a different
 database from their planned destination. New unregistered destinations are included
@@ -805,13 +805,15 @@ until ready, animating one placeholder at a time (`·/?` then `?/·`) every 0.5 
 left to right and then down to the next line. Other placeholders stay `?/?`. Loading markers share the drive’s green/red color; all `/` characters are gray
 and numeric values are gold; digits within letter-led labels retain their usual color.
 Zero byte sizes display as `0` without units.
-Available drive labels are green; unavailable labels are red. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
-The fragment map includes saved SQL routes, startup proposals and the main database.
-Unavailable configured drives remain listed in red, with statistics from the saved
-catalog. Empty directories under /media, /mnt and /run/media require a mounted ancestor.
-The bottom “Configured drives” section lists every configured alias with saved
-file counts and sizes across all database stores, even without a fragment route.
-Unavailable aliases are red.
+Top mapping aliases reflect local drive availability. Fragment prefixes are green
+if their resolved drive path exists and red if missing; database filenames are
+colored independently by SQLite-file presence. **Esc/F7** closes, and reopening refreshes the snapshot. Section titles identify mappings, namespaces and the fragment count/size fields.
+The fragment map includes saved active routes, remembered proposals and the main
+database. Mount discovery runs at startup when enabled and on each F7 opening;
+its inventory persists in SQLite so unmounting/restarting does not remove rows.
+New destinations are saved as paths only, without creation/activation. Configured
+aliases appear in these fragment rows; there is no separate Configured drives
+section. The top drive mappings still check local path/mount availability.
 Memory/Redis and in-memory SQLite show path mappings without file-backed stats.
 
 **F7** opens drive mappings; **o** toggles one/all expansion levels.

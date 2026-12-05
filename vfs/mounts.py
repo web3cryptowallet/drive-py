@@ -32,11 +32,48 @@ def mounted_drives(filename='/proc/self/mountinfo'):
     return sorted(result)
 
 
+def remember_fragment_map(settings, routes, *, overrides=None):
+    """Remember proposals in an existing coordinator without activating stores."""
+    import sqlite3
+    from contextlib import closing
+    from .adapter.fragmented import catalog_path
+    main = Path(database_path(settings)).expanduser().resolve()
+    if not main.is_file():
+        return dict(routes)
+    with closing(sqlite3.connect(main.as_uri() + '?mode=rw', uri=True)) as conn, conn:
+        has_inventory = conn.execute("SELECT 1 FROM sqlite_master WHERE name='fragment_map_inventory'").fetchone()
+        remembered = (dict(conn.execute('SELECT prefix, filename FROM fragment_map_inventory'))
+                      if has_inventory else {})
+        active = (dict(conn.execute('SELECT prefix, filename FROM db_fragments'))
+                  if conn.execute("SELECT 1 FROM sqlite_master WHERE name='db_fragments'").fetchone()
+                  else {})
+        # Registered routing is authoritative; proposals never rename active stores.
+        normalize = lambda values: {catalog_path(p): str(Path(f).expanduser().resolve())
+                                     for p, f in values.items()}
+        explicit = normalize(overrides or {})
+        for prefix, filename in explicit.items():
+            if prefix in active and Path(active[prefix]).resolve() != Path(filename):
+                raise ValueError(f'Cannot change database filename for existing fragment {prefix}')
+        merged = {**normalize(routes), **remembered, **explicit, **active}
+        if any(prefix in ('', '/') for prefix in merged):
+            raise ValueError('Fragment prefixes must be non-root catalog paths')
+        if not has_inventory:
+            conn.execute('CREATE TABLE fragment_map_inventory '
+                         '(prefix TEXT PRIMARY KEY, filename TEXT NOT NULL)')
+        changed = [(p, f) for p, f in merged.items() if remembered.get(p) != f]
+        if changed:
+            conn.executemany('INSERT INTO fragment_map_inventory VALUES (?, ?) '
+                             'ON CONFLICT(prefix) DO UPDATE SET filename=excluded.filename', changed)
+    # Keep current input spelling where it still names the saved destination.
+    return {p: str(routes[p]) if p in routes and Path(routes[p]).expanduser().resolve() == Path(f)
+            else f for p, f in merged.items()}
+
+
 def fragment_map(settings, mounts=None):
-    """Merge discovered routes with explicit config, without activating or persisting."""
+    """Discover and remember proposals without activating fragment databases."""
     explicit = settings.get('db_fragments', {})
     if not settings.get('db_fragments_auto', False):
-        return dict(explicit)
+        return remember_fragment_map(settings, explicit, overrides=explicit)
     if mounts is None:
         mounts = mounted_drives()
     directory = Path(database_path(settings)).parent / 'fragments'
@@ -72,7 +109,7 @@ def fragment_map(settings, mounts=None):
     # Normalize explicit prefixes through the same adapter contract before merging.
     from .adapter.fragmented import catalog_path
     routes.update({catalog_path(prefix): filename for prefix, filename in explicit.items()})
-    return routes
+    return remember_fragment_map(settings, routes, overrides=explicit)
 
 
 def fragment_statistics(settings, routes, *, progress=None):

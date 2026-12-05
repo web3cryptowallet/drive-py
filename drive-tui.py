@@ -5987,8 +5987,13 @@ class DriveMappingsView(PTScreen):
                     parent = os.path.dirname(parent)
                 return False
             return True
+        self.fragment_paths = {}
         self.fragment_style = lambda path: (
-            'class:green bold class:literal' if path == '/' or available(get_real_path(path))
+            'class:green bold class:literal' if os.path.exists(get_real_path(path))
+            else 'class:red bold class:literal')
+        self.fragment_database_style = lambda path: (
+            'class:green bold class:literal'
+            if os.path.isfile(os.path.expanduser(str(self.fragment_paths.get(path, ''))))
             else 'class:red bold class:literal')
         def path_fragment(path):
             return ('class:green class:literal' if available(path)
@@ -6006,7 +6011,11 @@ class DriveMappingsView(PTScreen):
         db = browser.vfs.db
         if isinstance(db, SQLiteDBAdapter) and db.db_path != ':memory:':
             self.fragment_settings = {'db_path': db.db_path}
-            self.fragment_routes = dict(getattr(db, 'fragments_config', {}))
+            from vfs.mounts import fragment_map
+            self.fragment_routes = fragment_map({
+                'db_path': db.db_path, 'db_fragments_auto': True,
+                'db_fragments': dict(getattr(db, 'fragments_config', {})),
+            })
             if db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='f7_statistics_cache'").fetchone():
                 cached = db.conn.execute('SELECT payload FROM f7_statistics_cache WHERE id=1').fetchone()
                 if cached:
@@ -6030,14 +6039,13 @@ class DriveMappingsView(PTScreen):
                         path_fragment(os.path.expanduser("~"))],
                        [('ansicyan bold class:literal', ':/'), ('', ' → '), path_fragment('/')],
                        ]
-        self.configured_drives = {'/' + alias.strip('/'): alias for alias in sorted(aliases)}
         self.fragment_start = len(self.lines)
         if self.fragment_settings is not None:
-            paths = {'/': db.db_path, **db.fragment_routes(), **self.fragment_routes}
+            paths = self.fragment_paths = {'/': db.db_path, **self.fragment_routes, **db.fragment_routes()}
             self.lines += [[('', '')], [('class:header', 'Fragment map · path → database')]]
             self.lines += [
                 [(self.fragment_style(path), path), ('', ' → '),
-                 ('class:literal', str(filename))]
+                 (self.fragment_database_style(path), str(filename))]
                 for path, filename in sorted(paths.items())]
             self.lines += [[('', '')], [('class:header',
                 'Fragments · path : files-to-move/files, bytes-to-move/bytes')]]
@@ -6046,26 +6054,14 @@ class DriveMappingsView(PTScreen):
                 [(self.fragment_style(path), path), (self.fragment_style(path), ' : ?/?, ?/?')]
                 for path in sorted(paths)]
         if self.fragment_settings is not None:
-            self.lines += self.configured_drive_rows()
-        if self.fragment_settings is not None:
-            configured = False
             for index in range(self.fragment_start, len(self.lines)):
                 row = self.lines[index]
-                if row and row[0][1].startswith('Configured drives ·'):
-                    configured = True
                 if len(row) != 2 or '?/?' not in row[1][1]:
                     continue
-                label = row[0][1]
-                if configured:
-                    path = next((path for path, alias in self.configured_drives.items() if alias == label), None)
-                    values = self.cached_statistics.get('totals', {}).get(path)
-                    if values is not None:
-                        self.cached_markers[index] = [str(values[0]), self.fragment_size(values[1])]
-                else:
-                    values = self.cached_statistics.get('report', {}).get(label)
-                    if values is not None:
-                        self.cached_markers[index] = [str(values['files_to_move']), str(values['files']),
-                            self.fragment_size(values['bytes_to_move']), self.fragment_size(values['bytes'])]
+                values = self.cached_statistics.get('report', {}).get(row[0][1])
+                if values is not None:
+                    self.cached_markers[index] = [str(values['files_to_move']), str(values['files']),
+                        self.fragment_size(values['bytes_to_move']), self.fragment_size(values['bytes'])]
         self.table = RowsControl(self.display_lines, cache=True)
         self.horizontal = HorizontalBar(self.table)
         self.focus = self.table
@@ -6106,13 +6102,6 @@ class DriveMappingsView(PTScreen):
     def fragment_size(size):
         return scan_size(size) if size else '0'
 
-    def configured_drive_rows(self, totals=None):
-        rows = [[('', '')], [('class:header', 'Configured drives · alias : files, bytes')]]
-        for path, alias in self.configured_drives.items():
-            value = '?/?' if totals is None else f'{totals[path][0]} files, {self.fragment_size(totals[path][1])}'
-            rows.append([(self.fragment_style(path), alias), (self.fragment_style(path), ' : ' + value)])
-        return rows
-
     def animate_fragment_step(self, step):
         if self.closed:
             return
@@ -6143,11 +6132,10 @@ class DriveMappingsView(PTScreen):
             step += 1
 
     async def load_fragment_stats(self):
-        from vfs.mounts import fragment_statistics, configured_drive_statistics, save_drive_statistics
+        from vfs.mounts import fragment_statistics, save_drive_statistics
         animation = asyncio.create_task(self.animate_fragments())
         try:
             report = await background_call(fragment_statistics, self.fragment_settings, self.fragment_routes)
-            totals = await background_call(configured_drive_statistics, self.fragment_settings, self.configured_drives)
         except (OSError, ValueError, sqlite3.Error) as exc:
             if not self.closed:
                 self.browser.show_notification(str(exc), error=True)
@@ -6161,7 +6149,7 @@ class DriveMappingsView(PTScreen):
         if self.closed:
             return
         try:
-            await background_call(save_drive_statistics, self.fragment_settings, report, totals)
+            await background_call(save_drive_statistics, self.fragment_settings, report, {})
         except (OSError, sqlite3.Error) as exc:
             if not self.closed:
                 self.browser.show_notification(str(exc), error=True)
@@ -6173,7 +6161,7 @@ class DriveMappingsView(PTScreen):
             counts = f"{values['files_to_move']}/{values['files']}"
             sizes = f"{self.fragment_size(values['bytes_to_move'])}/{self.fragment_size(values['bytes'])}"
             rows.append([(self.fragment_style(path), path), (self.fragment_style(path), f' : {counts}, {sizes}')])
-        self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows + self.configured_drive_rows(totals)
+        self.lines = self.lines[:self.fragment_start] + [[('', '')]] + rows
         self.invalidate()
 
     def close(self):

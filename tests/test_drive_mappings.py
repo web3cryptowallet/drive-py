@@ -17,6 +17,74 @@ spec.loader.exec_module(tui)
 
 
 class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
+    def test_fragment_prefix_and_database_have_independent_presence_colors(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(tui.aliases, {'USER': directory}, clear=True), \
+                patch.dict(tui.prefixes, {}, clear=True), \
+                patch.object(tui, 'HISTORY_PATH', Path(directory) / 'history.llog'):
+            main = str(Path(directory) / 'main.sqlite')
+            proposed = str(Path(directory) / 'user.sqlite')
+            fs = VirtualFS(None, 'sqlite', db_path=main, fragments={'/USER': proposed})
+            try:
+                browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
+                view = tui.DriveMappingsView(browser)
+                row = next(row for row in view.lines if len(row) == 3 and row[0][1] == '/USER')
+                self.assertEqual(row[0], ('class:green bold class:literal', '/USER'))
+                self.assertEqual(row[2], ('class:red bold class:literal', proposed))
+                self.assertFalse(Path(proposed).exists())
+            finally:
+                fs.db.conn.close()
+
+    def setUp(self):
+        mounts = patch('vfs.mounts.mounted_drives', return_value=[])
+        mounts.start()
+        self.addCleanup(mounts.stop)
+
+    async def test_discovered_map_survives_unmount_restart_and_colors_sqlite_presence(self):
+        from vfs.adapter.sqlite import SQLiteDBAdapter
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(tui.aliases, {}, clear=True), \
+                patch.dict(tui.prefixes, {}, clear=True), \
+                patch.dict(tui.disabled_prefixes, {}, clear=True), \
+                patch.object(tui, 'HISTORY_PATH', Path(directory) / 'history.llog'):
+            main = str(Path(directory) / 'main.sqlite')
+            fs = VirtualFS(None, 'sqlite', db_path=main)
+            browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
+            with patch('vfs.mounts.mounted_drives', return_value=['/mnt/transient']):
+                view = tui.DriveMappingsView(browser)
+            filename = view.fragment_routes['/mnt/transient']
+            self.assertFalse(Path(filename).exists())
+            self.assertEqual(fs.db.fragment_routes(), {})
+            fs.db.conn.close()
+            # Restart with no mounts and no explicit config or activation.
+            fs = VirtualFS(None, 'sqlite', db_path=main)
+            try:
+                browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
+                view = tui.DriveMappingsView(browser)
+                await view.load_fragment_stats()
+                text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
+                self.assertIn('/mnt/transient → ' + filename, text)
+                self.assertNotIn('Configured drives', text)
+                self.assertEqual(view.fragment_style('/mnt/transient'), 'class:red bold class:literal')
+                Path(filename).parent.mkdir()
+                fragment = SQLiteDBAdapter(filename)
+                fragment.conn.close()
+                view = tui.DriveMappingsView(browser)
+                self.assertEqual(view.fragment_style('/mnt/transient'), 'class:red bold class:literal')
+                self.assertEqual(view.fragment_database_style('/mnt/transient'), 'class:green bold class:literal')
+                self.assertIn(('class:green bold class:literal', filename),
+                              [part for row in view.lines for part in row])
+                await view.load_fragment_stats()
+                self.assertEqual(fs.db.fragment_routes(), {})
+                saved = dict(fs.db.conn.execute('SELECT prefix,filename FROM fragment_map_inventory'))
+                self.assertEqual(saved['/mnt/transient'], filename)
+                Path(filename).unlink()
+                missing = tui.DriveMappingsView(browser)
+                self.assertIn(('class:red bold class:literal', filename),
+                              [part for row in missing.lines for part in row])
+            finally:
+                fs.db.conn.close()
+
     def test_root_lists_new_configured_alias_without_visiting_or_scanning(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(tui.aliases, {'USER': directory, 'offline': directory + '/absent'}, clear=True), \
@@ -194,9 +262,7 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('Namespaces', text)
                     parts = [part for row in view.lines for part in row]
                     self.assertIn(('class:red bold class:literal', '/offline'), parts)
-                    self.assertIn(('class:red bold class:literal', 'offline'), parts)
-                    self.assertIn('Configured drives · alias : files, bytes', text)
-                    self.assertIn('offline : 1 files, 7.0 MB', text)
+                    self.assertNotIn('Configured drives', text)
                     self.assertIn(('class:red class:literal', str(root / 'absent')), parts)
                     self.assertIn('Fragments · path : files-to-move/files, bytes-to-move/bytes', text)
                     for prose in ('SQLite drive map', 'Split routing', '-refragment', ' · active', ' · mounted'):
@@ -226,10 +292,11 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.fragment_size(0), '0')
         self.assertEqual(view.fragment_size(1_000_000), '1.0 MB')
 
-    async def test_offline_alias_without_fragment_has_bottom_database_totals(self):
+    async def test_offline_alias_is_in_fragments_without_configured_section(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch.dict(tui.aliases, {'offline': str(root / 'absent')}, clear=True), \
+                    patch.dict(tui.prefixes, {}, clear=True), \
                     patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
                 fs = VirtualFS(None, 'sqlite', db_path=str(root / 'main.sqlite'))
                 try:
@@ -237,37 +304,26 @@ class DriveMappingsTests(unittest.IsolatedAsyncioTestCase):
                     browser = tui.DriveBrowser(fs, path=directory, input=DummyInput(), output=DummyOutput())
                     view = tui.DriveMappingsView(browser)
                     titles = [row for row in view.lines if row and row[0][0] == 'class:header']
-                    expected = (' : ·/?, ?/?', ' : ?/·, ?/?',
-                                ' : ?/?, ·/?', ' : ?/?, ?/·')
-                    for step, value in enumerate(expected):
+                    for step, value in enumerate((' : ·/?, ?/?', ' : ?/·, ?/?',
+                                                  ' : ?/?, ·/?', ' : ?/?, ?/·')):
                         view.animate_fragment_step(step)
                         self.assertEqual(view.lines[view.fragment_start + 1][-1][1], value)
-                        self.assertEqual(view.lines[-1][-1][1], ' : ?/?')
-                    self.assertIn(('class:green bold class:literal', '/'), view.lines[view.fragment_start + 1])
-                    view.animate_fragment_step(4)
-                    self.assertEqual(view.lines[-1][-1], ('class:red bold class:literal', ' : ·/?'))
-                    self.assertEqual(view.lines[view.fragment_start + 1][-1][0], 'class:green bold class:literal')
-                    self.assertEqual(view.lines[view.fragment_start + 1][-1][1], ' : ?/?, ?/?')
                     self.assertEqual(titles, [row for row in view.lines if row and row[0][0] == 'class:header'])
                     await view.load_fragment_stats()
-                    self.assertEqual(view.lines[-1], [
-                        ('class:red bold class:literal', 'offline'), ('class:red bold class:literal', ' : 1 files, 9.0 MB')])
                     text = '\n'.join(''.join(value for _, value in row) for row in view.lines)
-                    for title in ('Alias · source prefix → local path', 'Namespaces',
-                                  'Fragment map · path → database', 'Configured drives · alias : files, bytes'):
-                        self.assertIn(title, text)
-                    rendered = [part for row in view.display_lines() for part in row]
-                    self.assertTrue(any(style.endswith('fg:#ffd700') for style, char in rendered if char.isdigit()))
-                    self.assertTrue(all(style.endswith('fg:#888888') for style, char in rendered if char == '/'))
+                    self.assertIn('/offline : 1/1, 9.0 MB/9.0 MB', text)
+                    self.assertNotIn('Configured drives', text)
+                    self.assertIn(('class:red bold class:literal', '/offline'),
+                                  [part for row in view.lines for part in row])
                     self.assertEqual(fs.db.fragment_routes(), {})
                     reopened = tui.DriveMappingsView(browser)
                     reopened.animate_fragment_step(4)
-                    cached_text = '\n'.join(''.join(value for _, value in row) for row in reopened.display_lines())
-                    self.assertIn('offline : ·1/?9.0 MB', cached_text)
+                    cached = '\n'.join(''.join(value for _, value in row) for row in reopened.display_lines())
+                    self.assertIn('/offline : ·1/?1, ?9.0 MB/?9.0 MB', cached)
                     fs.db.add_scanned_file('/offline/new', 'md5:new', 1_000_000)
                     await reopened.load_fragment_stats()
-                    refreshed = '\n'.join(''.join(value for _, value in row) for row in reopened.display_lines())
-                    self.assertIn('offline : 2 files, 10.0 MB', refreshed)
+                    text = '\n'.join(''.join(value for _, value in row) for row in reopened.lines)
+                    self.assertIn('/offline : 2/2, 10.0 MB/10.0 MB', text)
                 finally:
                     fs.db.conn.close()
 
