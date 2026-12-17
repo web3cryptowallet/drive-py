@@ -24,6 +24,8 @@ Supported values:
 # SETTINGS JSON [
 {
     "db": "sqlite",
+    "plugin_dirs": [],
+    "plugin_sort_by_name": true,
     "db_dir": "",
     "db_filename": "drivevfs",
     "db_fragments_auto": false,
