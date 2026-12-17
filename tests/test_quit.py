@@ -66,7 +66,7 @@ class QuitTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.05)
                 self.assertIn('F1', rendered())
                 self.assertIn('F10', rendered())
-                for key in ('F2', 'F8', 'F9', 'F11', 'F12'):
+                for key in ('F2', 'F8', 'F11', 'F12'):
                     self.assertNotIn(key, rendered())
                 self.assertNotIn('SCAN STATUS', rendered())
                 scanner = tui.ScannerView(browser, startup=False)
@@ -85,12 +85,12 @@ class QuitTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(get_cwidth(text), width)
                 with patch.object(browser.app.output, 'get_size', return_value=SimpleNamespace(columns=160)):
                     text = ''.join(value for _, value in browser.function_keys())
-                    for label in ('Help', 'View', 'Status', 'Refresh', 'Stats', 'Paths', 'Quit'):
+                    for label in ('Help', 'View', 'Status', 'Refresh', 'Stats', 'Paths', 'Plugins', 'Quit'):
                         self.assertIn(label, text)
                     key_fragments = [(style, value) for style, value in browser.function_keys()
                                      if value.startswith('F')]
                     self.assertEqual([value for _, value in key_fragments],
-                                     ['F1', 'F3', 'F4', 'F5', 'F6', 'F7', 'F10'])
+                                     ['F1', 'F3', 'F4', 'F5', 'F6', 'F7', 'F9', 'F10'])
                     self.assertTrue(all('fg:#ffffff' in style and 'bg:#000000' in style
                                         for style, _ in key_fragments))
             finally:
@@ -106,9 +106,9 @@ class QuitTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(browser.app.run_async())
             try:
                 await asyncio.sleep(.05)
-                pipe.send_text('z')
+                pipe.send_text('w')
                 await asyncio.sleep(.08)
-                self.assertEqual(browser.clipboard_notice, 'Unknown key z')
+                self.assertEqual(browser.clipboard_notice, 'Unknown key w')
                 self.assertTrue(browser.clipboard_notice_error)
                 pipe.send_text('\x1bOQ')
                 await asyncio.sleep(.08)

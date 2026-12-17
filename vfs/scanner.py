@@ -560,7 +560,8 @@ class ScanControls:
 class DriveScanner:
     """One disk worker with independently enabled discovery/metadata/hash passes."""
     # INITIALIZE DRIVE SCANNER [
-    def __init__(self, db, path, events, stop, interval=5, controls=None, entries=(), root_names=(), timing=None, scan_roots=(), storage_path=None):
+    def __init__(self, db, path, events, stop, interval=5, controls=None, entries=(), root_names=(), timing=None, scan_roots=(), storage_path=None, image=None):
+        self.image = image
         self.source = db
         self.root_names = tuple(root_names)
         self.path = path.rstrip('/')
@@ -863,6 +864,8 @@ class DriveScanner:
     # READ LOCAL FILE METADATA AND CAPTURE ERRORS [
     def disk_info(self, path):
         try:
+            if self.image:
+                return self.image.stat(path), ''
             return os.lstat(get_real_path(path)), ''
         except (FileNotFoundError, NotADirectoryError):
             return None, ''
@@ -1244,8 +1247,11 @@ class DriveScanner:
                 elif disk_stat and stat.S_ISDIR(disk_stat.st_mode):
                     try:
                         self.report_activity("Enumerating disk directory", path)
-                        with os.scandir(get_real_path(path)) as disk_children:
-                            names.update(child.name for child in disk_children)
+                        if self.image:
+                            names.update(self.image.list(path))
+                        else:
+                            with os.scandir(get_real_path(path)) as disk_children:
+                                names.update(child.name for child in disk_children)
                         enumerated = True
                     except OSError as exc:
                         entry = replace(entry, state='directory', error=str(exc))
@@ -1315,9 +1321,11 @@ class DriveScanner:
             read = 0
             last_event = 0
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-            with os.fdopen(os.open(get_real_path(entry.path), flags), 'rb') as stream:
+            source = (self.image.open(entry.path) if self.image else
+                      os.fdopen(os.open(get_real_path(entry.path), flags), 'rb'))
+            with source as stream:
                 # Reject replacements, symlinks and special files without blocking.
-                before = os.fstat(stream.fileno())
+                before = self.image.stat(entry.path) if self.image else os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode):
                     return replace(entry, state='unknown', error='Not a regular file')
                 if (before.st_ino, before.st_dev, before.st_mtime_ns, before.st_size) != (
@@ -1335,7 +1343,9 @@ class DriveScanner:
                     if time.monotonic() - last_event >= .1:
                         self.emit(('entry', replace(entry, progress=min(99, int(read * 100 / max(1, entry.size))))))
                         last_event = time.monotonic()
-                after = os.fstat(stream.fileno())
+                if self.image and self.enabled(3) and read != disk_stat.st_size:
+                    return replace(entry, state='unknown', error='Incomplete image read')
+                after = self.image.stat(entry.path) if self.image else os.fstat(stream.fileno())
             if not self.enabled(3) or self.excluded(entry.path) or self.trashed(entry.path):
                 return replace(entry, progress=None, state='unknown')
             if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):

@@ -24,12 +24,49 @@ Multithreaded disk file comparison tool for verification and MD5 checksum report
 
 From the project directory, run `./run.sh` to open the terminal file browser.
 
+**Optional Python plugins**
+
+Set `"plugin_dirs": ["examples/plugins", "~/.config/drive-py/plugins"]` in
+the SETTINGS JSON block of `config.sh` and restart. Include only directories
+you trust and that exist. Plugins execute with your account permissions.
+The default `[]` disables loading. The [example](examples/plugins/notes.py)
+opens `.note` and `.notes` files with **Enter** or **w**. To create one, press
+**Shift+W** in Files, type a name such as `tasks` and press **Enter**.
+The editor opens `tasks.note` in the current directory. Try
+[the sample checklist](examples/tasks.note). Type `[] title`, switch panes
+with **Tab**, toggle with **Space** in the tree and save with **Ctrl+S**.
+See [Notes](FEATURE-notes.md) for the LiveComment format.
+
+Press **F9** or **Shift+P** for the plugin list and Info pane.
+`"plugin_sort_by_name": true` sorts this list by displayed name across directories.
+Set it to `false` for registration order. Neither choice affects Files or plugin priority.
+In this view,
+**h** or **F1** opens plugin help. If installed, add `"../drive-py-fs"` to
+`plugin_dirs` for disk readers and image and FFmpeg extension labels.
+Open trusted `.img`, `.dd`, `.dmg`, `.vdi` or `.vmdk` images with **Enter**.
+The **↳** marks browsable images. The row shows **...opening** and the current stage.
+Browse guest files read-only and press **s** to catalog them under paths such as
+`~fs-vdi0:disk.vdi/guest/file`. **F7** shows the alias and its host directory.
+Use **..** to leave the image.
+Dissect detects each filesystem and selects its plugin. UDIF DMGs require
+`qemu-img` with DMG support and temporary space for a decoded copy.
+The list uses `fs::` for filesystem handlers and `ext::` for extension plugins.
+DD and IMG use `ext::disk::image`. Media plugins are `ext::media::image`,
+`ext::media::sound` for audio, and `ext::media::ffmpeg` for video.
+`ext::osx::dmg` opens Apple disk images and delegates their filesystems to the shared reader.
+**(new)** marks a plugin with no registrations.
+See the [plugin API](FEATURE-plugins.md).
+
 Folder navigation batches catalog lookups and duplicate counts, reusing metadata
 from the directory listing. Empty-folder checks update in the background during
 interactive navigation. See [navigation performance](FEATURE-realtime-drive-scanner.md).
 
 **F1** opens context Help; **F3** cycles hex/string/image preview (`s` opens/hides Scan); **F10** quits. The bottom shortcut bar shows assigned function keys and hides
 while the scan status line is shown. See [function keys](FEATURE-function-keys.md).
+
+Click **Name**, **Size**, **Files** or **Dups** in the file table to sort.
+Click the active header again to reverse the order. **Files** orders folders
+by descendant file count. Folders stay above files and selection follows the item.
 
 **z** cycles file sorting: name → size → dups → dups-size → size-dups.
 Numeric fields sort highest first; combined modes use primary/secondary keys.

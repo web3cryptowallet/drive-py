@@ -2,6 +2,43 @@
 
 ## Main TUI (prompt_toolkit)
 
+Press **F9** or **Shift+P** for a full-screen plugin list on the left and Info on the right.
+Use ↑/↓, Home/End or Page Up/Down to select. Press **Tab** to switch panes and
+**h** or **F1** for plugin help. Close with **Esc**, **Enter**, **F9** or **Shift+P**.
+
+The list uses `fs::` for filesystem handlers and `ext::` for extension plugins.
+DD and IMG use `ext::disk::image`. Media plugins are `ext::media::image`,
+`ext::media::sound` for audio, and `ext::media::ffmpeg` for video.
+`ext::osx::dmg` opens Apple disk images and delegates their filesystems to the shared reader.
+F9 uses `"plugin_sort_by_name": true` by default. Set it to `false` in
+config.sh and restart to display registration order. Errors stay at the end.
+**(new)** marks a loaded plugin with no registrations.
+With drive-py-fs enabled, press **Enter** on a trusted disk image marked
+**↳**. The row shows **...opening** and the current stage, including filesystem
+detection and root entries read. Browse the guest files
+as folders, press **s** to scan, and use **..** to leave the image.
+Catalog paths look like `~fs-vdi0:1.vdi/etc/hosts`. **F7** shows the host
+directory mapped to each image alias.
+Supported suffixes are `.dd`, `.img`, `.dmg`, `.vdi` and `.vmdk`.
+UDIF DMGs require `qemu-img` and temporary space.
+Image and FFmpeg plugins preserve built-in preview controls.
+HFS+ and the external image window have no implementation yet.
+
+With examples/plugins enabled, press **Shift+W** in Files to create a note.
+Type a name and press **Enter**. The plugin adds `.note` if needed. **Esc**
+cancels before creation. An existing file is never overwritten.
+**Enter** or **w** edits a selected `.note`
+or `.notes` file. Start tasks with `[]note` or `[] note`. Following lines are
+the body. **Tab** or **Shift+Tab** switches panes. In the tree **Up/Down**
+select and **PageUp/PageDown** move ten entries. **Space** toggles completion
+and **Enter** jumps to the heading. **Ctrl+S** writes paired LiveComment
+tags. A completed `# + note [` block appears as `[+] note`. Press **Esc**
+to close, then **Esc** again to discard unsaved edits. See [Notes](FEATURE-notes.md).
+
+Configured plugins add Files shortcuts to **h** and **F1**. Search with **/**
+and press Enter to run a command on the selection. Info shows registered file
+types. **F3** still cycles previews. See [plugin setup](FEATURE-plugins.md).
+
 Startup directories and configured mount roots may be symlinks; their resolved
 targets are used to match catalog drive aliases.
 
@@ -87,10 +124,22 @@ remain in the launch working directory. `run.sh` first changes to the project
 directory. Configured local drive mounts translate to VFS aliases. Invalid or
 non-directory paths produce a command-line error. `-d` selects log input.
 
+Click a file table header to sort. Click it again to reverse direction.
+
+| Header | Sort value |
+| --- | --- |
+| Name / Path | Filename, initially ascending |
+| Size | Bytes for files and cached totals for folders, largest first |
+| Files | Descendant file count for folders, highest first. Every regular file counts as one |
+| Dups | Catalog paths with the same file hash, highest first |
+
+Unknown sizes and duplicate counts stay last in their group. The Files header
+is available by mouse. Pressing **z** after **Files** selects **Dups**.
+
 Press **z** in the main browser to cycle sorting: **name → size → dups →
 dups-size → size-dups**. Name ascends; numeric values descend. Combined modes
 use the first field as primary and the second as tie-breaker, then filename.
-Directories stay alphabetical before files; expanded subtrees and selection
+Directories stay before files. Expanded subtrees and selection
 stay together. The title shows `z:<mode>`. The mode lasts for the session and
 sort changes reuse loaded metadata. See [file sorting](FEATURE-file-sort.md).
 
@@ -690,9 +739,9 @@ the current preview snapshot; reopen it to refresh filesystem changes.
 
 **d** opens/closes the D archive list (outside search); **Ctrl+D** retains its
 Files reset/removal behavior. **f** toggles Quick View filtered/all duplicates
-from either Files or Info focus. Help omits ordinary arrow/PageUp/PageDown/
-Home/End shortcut entries while retaining their working navigation bindings.
-Shift filename-scrolling shortcuts remain listed.
+from either Files or Info focus. Help includes arrow, PageUp/PageDown, Home/End and Shift navigation shortcuts.
+Use **/** in Help to search keys, actions and descriptions. Files and Help
+navigation appear separately because they act on different selections.
 
 
 
@@ -842,7 +891,7 @@ and mode progress/time estimates.
 **F1** opens context Help (press again to close); **F10** quits through the usual
 save/cleanup path, including while typing in a search field. Existing h/q/Ctrl+C
 shortcuts remain. The bottom row lists assigned keys: Help (F1), View (F3), Status (F4), Refresh (F5),
-Stats (F6), Paths (F7) and Quit (F10); unused keys are hidden. Key names are white on black. Existing per-view key
+Stats (F6), Paths (F7), Plugins (F9) and Quit (F10); unused keys are hidden. Key names are white on black. Existing per-view key
 scopes remain. Labels shorten on narrow terminals. When the scan status line is
 present, it replaces the function-key hints; removing scan sessions restores them.
 

@@ -6,7 +6,7 @@ import os
 
 from .adapter.memory import MemoryDBAdapter
 from .nodes import VFSNode
-from .paths import aliases, get_real_path, get_stat_info, path_update_prefix, catalog_identity_path
+from .paths import is_image_path, aliases, get_real_path, get_stat_info, path_update_prefix, catalog_identity_path
 from .adapter.redis import RedisDBAdapter
 from .adapter.sqlite import SQLiteDBAdapter
 from .adapter.fragmented import FragmentedSQLiteDBAdapter
@@ -36,6 +36,8 @@ class VirtualFS:
         if db_type == "memory" or rebuild_db:
             self.db.build(data["files"], data.get("hashes", {}))
 
+        self.images = {}
+        self.image_paths = {}
         self._local_nodes = {}
         self.cwd = self.db.get_root()
 
@@ -93,7 +95,31 @@ class VirtualFS:
         elif explicit:
             raise ValueError(f'Cannot open startup directory: {path}')
 
+    def assign_image_alias(self, image):
+        kind = image.source.suffix[1:].lower()
+        directory = str(image.source.parent)
+        if isinstance(self.db, SQLiteDBAdapter):
+            alias = self.db.image_path_alias(kind, directory)
+        else:
+            paths = self.image_paths.setdefault(kind, {})
+            alias = paths.setdefault(directory, f'~fs-{kind}{len(paths)}')
+        image.use_alias(alias)
+
+    def image_path_mappings(self):
+        if isinstance(self.db, SQLiteDBAdapter):
+            return dict(self.db.conn.execute('SELECT alias, directory FROM image_paths'))
+        return {alias: directory for paths in self.image_paths.values()
+                for directory, alias in paths.items()}
+
+    def image_for(self, path):
+        if not path or not is_image_path(path):
+            return None
+        return next((im for root, im in self.images.items()
+                     if path == root or path.startswith(root + '/')), None)
+
     def _parent(self, node):
+        if node.id in self.images:
+            return self.images[node.id].parent
         if node.parent_id is None:
             return None
         route = node.info.get('_navigation_path')
@@ -123,6 +149,8 @@ class VirtualFS:
         return node
 
     def _child(self, parent, name, *, catalog_lookup=None, catalog_root=None, stat_info=None):
+        if self.image_for(parent.id):
+            return self.get_from_path(parent.id + "/" + name)
         node = self._lookup_child(parent, name, catalog_lookup=catalog_lookup,
                                   catalog_root=catalog_root, stat_info=stat_info)
         route = parent.info.get('_navigation_path')
@@ -219,6 +247,15 @@ class VirtualFS:
         """Merge immediate disk entries with database nodes without changing storage."""
         node = node or self.cwd
         children = {child.name: child for child in self.db.get_children(node)}
+        image = self.image_for(node.id)
+        if image:
+            result = []
+            for name in image.list(node.id):
+                path = node.id + '/' + name
+                result.append(image.node(path, children.get(name)))
+                if infos is not None:
+                    infos[path] = image.info(path)
+            return sorted(result, key=lambda item: (not item.is_dir, item.name))
         # Bound catalog work by directories/namespaces, not by disk entry count.
         catalog_children = {node.id: children.copy()}
         catalog_root = self.db.get_root()
@@ -344,16 +381,10 @@ class VirtualFS:
     # INSPECT FILE METADATA AND DUPLICATE CONTENT [
 
     def get_full_info(self, node, only_stat=False):
-        if node.is_dir:
-            current_path = node.id
-            info = get_stat_info(current_path)
-
-            return info
-
         current_path = node.id
-        info = get_stat_info(current_path)
-
-        if only_stat:
+        image = self.image_for(current_path)
+        info = image.info(current_path) if image else get_stat_info(current_path)
+        if node.is_dir or only_stat:
             return info
 
         # ADD DUPS
@@ -402,6 +433,21 @@ class VirtualFS:
     def get_from_path(self, fullpath):
         if not fullpath or fullpath == "/":
             return self.db.get_root()
+        if is_image_path(fullpath):
+            fullpath = "/" + fullpath.lstrip("/")
+        image = self.image_for(fullpath)
+        if image:
+            try:
+                return image.node(fullpath)
+            except OSError:
+                return None
+        if is_image_path(fullpath):
+            node = self.db.get_root()
+            for name in normalize_path(fullpath)[1]:
+                node = self.db.get_child(node, name)
+                if node is None:
+                    break
+            return node
         original = fullpath
         if not fullpath.startswith('/'):
             fullpath = self.decode_source_path(fullpath)

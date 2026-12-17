@@ -136,8 +136,7 @@ def help_entries(lines, strip):
                 entry.section = 'Help'
             groups.setdefault(entry.section, []).append(entry)
         entries = [entry for group in groups.values() for entry in group]
-    return [entry for entry in entries if entry.key.lower() not in {
-        'up', 'down', 'left', 'right', 'pageup', 'pagedown', 'pgup', 'pgdown', 'home', 'end'}]
+    return entries
 
 
 def highlighted(text, query, style=''):

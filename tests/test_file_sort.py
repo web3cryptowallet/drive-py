@@ -3,6 +3,7 @@ import asyncio
 import importlib.util
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -74,6 +75,65 @@ class FileSortTests(unittest.IsolatedAsyncioTestCase):
                 browser.app.exit()
                 await asyncio.wait_for(task, 3)
 
+    async def test_click_rendered_headers_and_reverse_without_losing_selection(self):
+        with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
+            root = Path(directory) / 'files'
+            fs = VirtualFS({'files': {}})
+            for name, size, digest in [('alpha', 4, 'same'), ('beta', 9, 'one'),
+                                       ('gamma', 4, 'same'), ('unknown', 2, None),
+                                       ('large/a', 12, 'large'), ('many/a', 1, 'small'),
+                                       ('many/b', 1, 'small')]:
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b'x' * size)
+                if digest:
+                    fs.db.add_scanned_file(str(path), 'md5:' + digest, size)
+            with patch.object(tui, 'HISTORY_PATH', Path(directory) / 'history.llog'):
+                browser = tui.DriveBrowser(fs, path=str(root), input=pipe, output=DummyOutput())
+            browser.refresh('beta', update_info=False)
+            selected = browser.rows[browser.selected]
+            task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+
+            async def click(title, button=0):
+                screen = browser.app.renderer.last_rendered_screen
+                pos = screen.visible_windows_to_write_positions[browser.files]
+                header = ''.join(screen.data_buffer[pos.ypos - 1][x].char
+                                 for x in range(pos.xpos, pos.xpos + pos.width))
+                x = pos.xpos + header.index(title) + 1
+                y = pos.ypos
+                pipe.send_text(f'\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m')
+                await asyncio.sleep(.07)
+                self.assertIs(browser.rows[browser.selected], selected)
+                self.assertEqual(browser.rows[0]['name'], '..')
+                return [row['name'] for row in browser.rows[1:]]
+
+            try:
+                await asyncio.sleep(.08)
+                self.assertEqual((await click('Files'))[:2], ['many', 'large'])
+                self.assertEqual((await click('Files'))[:2], ['large', 'many'])
+                self.assertEqual((await click('Size'))[:3], ['large', 'many', 'beta'])
+                self.assertEqual((await click('Size'))[:3], ['many', 'large', 'unknown'])
+                self.assertEqual((await click('Dups'))[2:], ['alpha', 'gamma', 'beta', 'unknown'])
+                self.assertEqual((await click('Dups'))[2:], ['beta', 'alpha', 'gamma', 'unknown'])
+                self.assertEqual((await click('Name'))[2:], ['alpha', 'beta', 'gamma', 'unknown'])
+                self.assertEqual((await click('Name'))[:3], ['many', 'large', 'unknown'])
+                await click('Size', button=2)
+                self.assertEqual(browser.file_sort_mode, 'name')
+                await click('Files')
+                path = str(root / 'large')
+                scan = SimpleNamespace(directory_counts={path: 10}, directory_sizes={path: 100},
+                                       directory_size_dirty={path})
+                with patch.object(browser, 'scanners', [scan]):
+                    browser.update_scan_directory_sizes(scan)
+                self.assertEqual(browser.rows[1]['name'], 'large')
+                self.assertIs(browser.rows[browser.selected], selected)
+                browser.cycle_file_sort()
+                self.assertEqual(browser.file_sort_mode, 'dups')
+            finally:
+                if not task.done():
+                    browser.app.exit()
+                await task
+
     async def test_expanded_subtrees_stay_together_and_deferred_dups_resort(self):
         with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
             root = Path(directory) / 'files'
@@ -87,7 +147,7 @@ class FileSortTests(unittest.IsolatedAsyncioTestCase):
                 browser = tui.DriveBrowser(fs, path=str(root), input=pipe, output=DummyOutput())
             browser.expanded_dirs.add(str(root / 'folder'))
             browser.refresh('outside', update_info=False)
-            for mode in browser.FILE_SORT_MODES:
+            for mode in (*browser.FILE_SORT_MODES, 'files'):
                 browser.file_sort_mode = mode
                 browser.sort_file_rows()
                 names = [row['name'] for row in browser.rows]

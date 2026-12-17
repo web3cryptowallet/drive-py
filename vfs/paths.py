@@ -3,6 +3,7 @@
 # IMPORT DRIVE MAPPING AND LOCAL FILESYSTEM METADATA DEPENDENCIES [
 
 import os
+import re
 import stat
 
 from .utils import normalize_path
@@ -40,9 +41,15 @@ def path_update_prefix(path):
 
 # REPLACE DRIVE PREFIXES WITH ALIASES ]
 # PRESERVE SOURCE PATH ORIGINS AT THE CATALOG IMPORT BOUNDARY [
+def is_image_path(path):
+    return bool(re.match(r'^/?(?:~fs-[a-z]+[0-9]+:|fs-[a-z]+>:/)', path))
+
+
 def catalog_source_path(path):
     """Store a source path, retaining relative versus absolute spelling."""
     path = os.fspath(path)
+    if is_image_path(path):
+        return '/' + path.lstrip('/')
     if path.startswith('/@:'):
         path = '/~:' + path[3:]
     elif path.startswith('@:'):
@@ -85,6 +92,8 @@ def catalog_source_data(data):
 
 def get_real_path(path):
     path = os.fspath(path)
+    if is_image_path(path):
+        return '/' + path.lstrip('/')
     if path.startswith('/@:'):
         path = '/~:' + path[3:]
     elif path.startswith('@:'):

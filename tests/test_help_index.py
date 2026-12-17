@@ -77,7 +77,9 @@ class HelpIndexTests(unittest.IsolatedAsyncioTestCase):
                 pipe.send_text('\r')
                 await until(lambda: browser.clipboard_notice == f'Applied key Tab: {selected.short}')
                 self.assertIs(browser.screen_stack[-1][0], view)
-                self.assertFalse(any(entry.key in {'Up', 'Down', 'Left', 'Right', 'PageUp', 'PageDown', 'Home', 'End'} for entry in view.entries))
+                for local in (True, False):
+                    keys = {entry.key for entry in view.entries if entry.local == local}
+                    self.assertTrue({'Up', 'Down', 'Left', 'Right', 'PageUp', 'PageDown', 'Home', 'End'} <= keys)
                 view.search_focus()
                 pipe.send_text('\x1b[5~')
                 await until(lambda: view.index == column_ids[0])
@@ -485,11 +487,9 @@ class HelpBindingCoverageTests(unittest.TestCase):
             return {key.value if hasattr(key, 'value') else key
                     for binding in bindings.bindings
                     if binding.handler.__name__ != 'unknown_key'
-                    for key in binding.keys
-                    if (key.value if hasattr(key, 'value') else key) not in
-                    {'up', 'down', 'left', 'right', 'pageup', 'pagedown', 'home', 'end'}}
-        def documented(lines):
-            return {normalized(entry.key) for entry in help_entries(lines, tui.plain_markup)}
+                    for key in binding.keys}
+        def documented(lines, local=False):
+            return {normalized(entry.key) for entry in help_entries(lines, tui.plain_markup) if local or not entry.local}
         with tempfile.TemporaryDirectory() as directory:
             browser = tui.DriveBrowser(VirtualFS({'files': {}}), path=directory,
                                        input=DummyInput(), output=DummyOutput())
@@ -503,4 +503,4 @@ class HelpBindingCoverageTests(unittest.TestCase):
             self.assertEqual(shared - scan_keys, set())
             for lines in (tui.main_help(0), tui.SCANNER_HELP):
                 view = tui.HelpView(browser, 'Help', lines)
-                self.assertEqual(bound_keys(view.keys) - documented(lines), set())
+                self.assertEqual(bound_keys(view.keys) - documented(lines, local=True), set())
