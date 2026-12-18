@@ -15,10 +15,24 @@ config.sh and restart to display registration order. Errors stay at the end.
 **(new)** marks a loaded plugin with no registrations.
 With drive-py-fs enabled, press **Enter** on a trusted disk image marked
 **↳**. The row shows **...opening** and the current stage, including filesystem
-detection and root entries read. Browse the guest files
-as folders, press **s** to scan, and use **..** to leave the image.
-Catalog paths look like `~fs-vdi0:1.vdi/etc/hosts`. **F7** shows the host
-directory mapped to each image alias.
+detection, with a green rotating circle and elapsed seconds during opening. Choose a partition folder first, even for a single-partition image. Detected
+partitions with unknown or unsupported filesystems appear as entries with a
+size and a Quickview explanation. Linux swap appears as a separate partition
+with the `SWAPSPACE2` signature in Quickview. Press **F3** on any readable partition to toggle its raw hex preview.
+Press **Enter** on a recognized filesystem to browse its files. Quickview shows start and end sectors when the partition table reports
+them.
+Browse the guest files
+as folders, press **s** to scan, and use **..** to leave the image. **F3**
+on a guest symlink shows its target and whether it resolves inside the image.
+Quickview also shows host symlink targets. Click a resolved target or focus
+Quickview and press **Enter** to jump to it.
+Catalog paths look like `~fs-vdi0:1.vdi/etc/hosts`. **F7** shows the image
+file mapped to each alias. Use the arrow keys and **Enter** in F7 to select
+that file in Files. Select **..** at the image root to see
+the image file size, directory counts and timestamps above the reader, filesystem
+handlers, partition table and available format versions
+in Quickview. For supported encrypted volumes, enter the masked password in
+Quickview and press **Enter**, or press **Esc** to cancel. A disconnected image row marked with a red circle opens previously scanned catalog entries.
 Supported suffixes are `.dd`, `.img`, `.dmg`, `.vdi` and `.vmdk`.
 UDIF DMGs require `qemu-img` and temporary space.
 Image and FFmpeg plugins preserve built-in preview controls.
@@ -117,6 +131,8 @@ Pass an optional startup directory, including `~`, relative paths or paths with 
 Direct execution requires prompt_toolkit, term-image and Pillow in the Python environment (for example,
 activate `.venv` first); `run.sh` manages dependencies through uv. With an empty
 or omitted path, the browser restores the last saved directory for this database.
+Inside a disk image it also restores the selected row. If the source image
+is disconnected, it uses the saved catalog when available.
 On first launch, or if that directory is unavailable, it uses the process's current
 directory. An explicit startup path always wins. The positional path changes
 only the browsing location; config, log discovery and SQLite cache resolution
@@ -532,7 +548,8 @@ blacklist, and `L` lists it. **Ctrl+B** independently shows/hides blacklisted
 entries in Files without changing scan exclusions.
 
 **Ctrl+D** moves the selected file/folder's database records into the **D** trash
-table, leaving disk contents untouched. **d** opens that archive. Active scans are
+table, leaving disk contents untouched. On a disconnected disk image, it
+archives the saved partition and file records. **d** opens that archive. Active scans are
 stopped first, and trashed paths stay excluded from later scans so they are not
 immediately re-added. Restore/purge UI is deferred; metadata is retained.
 `Delete` opens the selection removal dialog (both options checked); uncheck Remove file now to queue for Apply.
@@ -589,7 +606,10 @@ for modified, red for missing and white for new/unverified. Active scan rotation
 is purple in Mode 2 (Medium), and gold in Lite and Heavy.
 
 Saved checksums load on demand per directory, with up to 32 directories cached
-by the worker across passes. The popup identifies the directory being loaded.
+by the worker across passes. The worker log identifies the directory being
+loaded and its bucket number. During the lookup the map scrolls the **C**
+marker into view, keeping the selection and details in place. Lite checks
+directory contents and skips saving unchanged catalog entries.
 SQLite filters by path in the database; missing checksum-only descendants remain
 visible to discovery. Large directory subtrees may still require a key scan.
 
@@ -677,6 +697,9 @@ highlighting and duplicate navigation.
 Trash duplicate rows show a green `●` for files present on disk and red `●` for
 missing/inaccessible files. Collapse and expand again to refresh status; cursor
 movement uses cached status. Green indicates presence, not checksum verification.
+
+When the file preview is unavailable, Quickview shows saved duplicates
+just below the preview message.
 
 Quick View duplicate navigation: Tab to Info, then Up/Down selects duplicates,
 PageUp/PageDown moves ten duplicate entries, Home/End selects first/last, Right/Enter jumps to the
@@ -883,8 +906,12 @@ Info metadata uses separate lines for **Size**, **Disk free** (when available),
 Press **F7** in Files to inspect drive paths and bottom fragment statistics; **Esc/F7** closes.
 See [drive mapping controls](FEATURE-drive-mappings.md).
 
-F6 opens scan statistics. See [help.md](help.md) for adaptive size/rate units
-and mode progress/time estimates.
+The scanner shows separate **Current mode** and **Previous mode** rows for
+files, bytes, and elapsed time. The three worker log rows use a black
+background and shorten long paths in the middle. The log refreshes every
+half-second, with immediate updates when the checksum marker changes.
+**F6** opens the full
+scan statistics.
 
 ## Function keys
 
@@ -1023,5 +1050,7 @@ space-only layout, including after resizing the pane.
 
 Path history: `[` back, `]` forward; click `< >` at the right of the path label in the file table’s top border. Long paths retain their ending with `...`. Missing directories are
 skipped with one notification showing the first and last unavailable paths.
+History can reopen a disk image and return to a guest folder. For a
+disconnected image it uses the saved catalog when available.
 The leftmost `<` in the Files top border goes to the parent directory. The path
 label has a white background; the right-hand `< >` navigate path history.

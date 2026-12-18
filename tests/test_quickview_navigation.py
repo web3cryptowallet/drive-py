@@ -19,6 +19,43 @@ spec.loader.exec_module(tui)
 
 
 class QuickViewNavigationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_directory_symlink_opens_from_quickview(self):
+        with tempfile.TemporaryDirectory() as temp, create_pipe_input() as pipe:
+            root = Path(temp)
+            target = root / 'target'
+            target.mkdir()
+            (root / 'src').symlink_to(target, target_is_directory=True)
+            fs = VirtualFS({'files': {}})
+            with patch.object(tui, 'HISTORY_PATH', root / 'history'):
+                browser = tui.DriveBrowser(fs, path=temp, input=pipe, output=DummyOutput())
+            browser.refresh('src', update_info=False)
+            browser.cycle_file_preview()
+            self.assertIn('Target: ' + str(target), browser.info.text)
+            self.assertIn(str(target), browser.info_paths.values())
+            browser.app.layout.focus(browser.info)
+            task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+            try:
+                await asyncio.sleep(.05)
+                pipe.send_text('\r')
+                async with asyncio.timeout(5):
+                    while browser.original_path(fs.pwd()) != str(target):
+                        await asyncio.sleep(.05)
+                self.assertTrue(browser.app.layout.has_focus(browser.control))
+                browser.go_path(str(root))
+                browser.refresh('src', update_info=False)
+                browser.cycle_file_preview()
+                link_row = next(row for row, path in browser.info_paths.items() if path == str(target))
+                with set_app(browser.app):
+                    browser.info.control.create_content(80, 14)
+                    for kind in (MouseEventType.MOUSE_DOWN, MouseEventType.MOUSE_UP):
+                        browser.info.control.mouse_handler(MouseEvent(
+                            position=Point(x=2, y=link_row), event_type=kind,
+                            button=MouseButton.LEFT, modifiers=frozenset()))
+                self.assertEqual(browser.original_path(fs.pwd()), str(target))
+            finally:
+                browser.app.exit()
+                await task
+
     async def test_media_reserves_three_duplicate_rows_and_scrolls(self):
         from prompt_toolkit.data_structures import Size
         class Output(DummyOutput):
@@ -55,6 +92,35 @@ class QuickViewNavigationTests(unittest.IsolatedAsyncioTestCase):
                 browser.app.exit()
                 await task
 
+    async def test_unavailable_preview_keeps_three_duplicates_in_view(self):
+        from prompt_toolkit.data_structures import Size
+
+        class Output(DummyOutput):
+            def get_size(self):
+                return Size(rows=26, columns=100)
+
+        with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
+            root = Path(directory)
+            fs = VirtualFS({'files': {}})
+            missing = root / 'missing.txt'
+            for path in [missing, *(root / f'copy{i}.txt' for i in range(5))]:
+                if path != missing:
+                    path.write_text('same')
+                fs.db.add_scanned_file(str(path), 'md5:' + 'a' * 32, 4)
+            with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                browser = tui.DriveBrowser(fs, path=directory, input=pipe, output=Output())
+            browser.show_info(preview_node=fs.get_from_path(str(missing)))
+            self.assertIn('Preview unavailable', browser.info.text)
+            task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+            try:
+                await asyncio.sleep(.15)
+                first_three = sorted(browser.info_paths)[:3]
+                self.assertEqual(len(first_three), 3)
+                self.assertTrue(set(first_three).issubset(browser.info.window.render_info.displayed_lines))
+            finally:
+                browser.app.exit()
+                await task
+
     async def test_real_path_filter_excludes_selected_aliases_and_toggle(self):
         with tempfile.TemporaryDirectory() as directory, create_pipe_input() as pipe:
             root = Path(directory)
@@ -76,7 +142,7 @@ class QuickViewNavigationTests(unittest.IsolatedAsyncioTestCase):
             browser.selected = next(i for i, row in enumerate(browser.rows) if row['name'] == 'link.txt')
             browser.show_info()
             self.assertIn('Duplicates (1/4)', browser.info.text)
-            self.assertEqual(list(browser.info_paths.values()), [str(root / 'copy-link.txt')])
+            self.assertEqual(list(browser.info_paths.values()), [str(original), str(root / 'copy-link.txt')])
             browser.app.layout.focus(browser.info)
             task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
             try:
@@ -86,14 +152,14 @@ class QuickViewNavigationTests(unittest.IsolatedAsyncioTestCase):
                     pipe.send_text('f')
                     await asyncio.sleep(.04)
                     self.assertTrue(browser.app.layout.has_focus(browser.control))
-                    self.assertEqual(len(browser.info_paths), 4)
+                    self.assertEqual(len(browser.info_paths), 5)
                     self.assertEqual(set(browser.info_paths.values()), {str(original), str(root / 'alias' / 'original.txt'), str(root / 'copy-link.txt'), str(root / 'copy.txt')})
                     self.assertIn('Duplicates (4/4)', browser.info.text)
                     self.assertNotIn(str(root / 'link.txt'), browser.info_paths.values())
                     self.assertIn('· all ·', browser.info.text)
                     pipe.send_text('f')
                     await asyncio.sleep(.04)
-                    self.assertEqual(len(browser.info_paths), 1)
+                    self.assertEqual(len(browser.info_paths), 2)
                     self.assertIn('· filtered ·', browser.info.text)
             finally:
                 browser.app.exit()

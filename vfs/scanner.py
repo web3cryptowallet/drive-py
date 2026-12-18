@@ -63,6 +63,8 @@ class ScanStats:
     hash_started: float | None = None
     mode_counts: tuple = ((0, 0),) * 3
     mode_current: tuple = ((0, 0),) * 3
+    mode: int = 0
+    previous_mode: int = 0
 
     # CALCULATE RECENT SCAN THROUGHPUT [
     def recent_rate(self, column):
@@ -560,8 +562,9 @@ class ScanControls:
 class DriveScanner:
     """One disk worker with independently enabled discovery/metadata/hash passes."""
     # INITIALIZE DRIVE SCANNER [
-    def __init__(self, db, path, events, stop, interval=5, controls=None, entries=(), root_names=(), timing=None, scan_roots=(), storage_path=None, image=None):
+    def __init__(self, db, path, events, stop, interval=5, controls=None, entries=(), root_names=(), timing=None, scan_roots=(), storage_path=None, image=None, checksum_progress=None):
         self.image = image
+        self.checksum_progress = checksum_progress
         self.source = db
         self.root_names = tuple(root_names)
         self.path = path.rstrip('/')
@@ -587,6 +590,8 @@ class DriveScanner:
         self.activity = (time.monotonic(), "Starting scanner")
         self.last_activity_event = float("-inf")
         self.current_mode = 0
+        self.last_mode = 0
+        self.previous_mode = 0
         self.elapsed = 0.
         self.checkpoints = None
         self.requests_seen = [0, 0, 0]
@@ -607,14 +612,20 @@ class DriveScanner:
         self.count_revisions = [None] * 3
     # INITIALIZE DRIVE SCANNER ]
     # DELIVER SCANNER EVENTS WITH BACKPRESSURE [
-    def report_activity(self, operation, path=None, *, force=False):
+    def report_activity(self, operation, path=None, *, force=False, nonblocking=False):
         """Expose the exact worker step before blocking I/O; bound UI log traffic."""
         now = time.monotonic()
         message = operation + (f' · {path}' if path is not None else '')
         self.activity = (now, message)
-        if force or now - self.last_activity_event >= .25:
+        if force or now - self.last_activity_event >= .5:
             self.last_activity_event = now
-            self.emit(('activity', message))
+            if nonblocking:
+                try:
+                    self.events.put_nowait(('activity', message))
+                except Full:
+                    pass
+            else:
+                self.emit(('activity', message))
 
     def excluded(self, path):
         return any(path == root or path.startswith(root.rstrip('/') + '/')
@@ -660,7 +671,9 @@ class DriveScanner:
                                          self.paths, self.size_scanned, tuple(self.rate_samples),
                                          tuple(self.hash_samples), self.hash_started,
                                          tuple(tuple(row) for row in self.mode_counts),
-                                         tuple(tuple(row) for row in self.mode_current))))
+                                         tuple(tuple(row) for row in self.mode_current),
+                                         self.current_mode,
+                                         self.previous_mode if self.current_mode else self.last_mode)))
             self.last_stats = now
     # REPORT STATS FOR DRIVE SCANNER ]
     # CHECK WHETHER THE REQUESTED SCAN MODE CAN RUN [
@@ -680,6 +693,11 @@ class DriveScanner:
     # CHECK WHETHER THE REQUESTED SCAN MODE CAN RUN ]
     # BEGIN MODE FOR DRIVE SCANNER [
     def begin_mode(self, mode):
+        if mode != self.last_mode:
+            self.previous_mode, self.last_mode = self.last_mode, mode
+            self.rate_samples.clear()
+            self.hash_samples.clear()
+            self.hash_started = None
         revision = self.controls.run_revisions[mode - 1]
         if self.count_revisions[mode - 1] != revision:
             self.mode_current[mode - 1] = [0, 0]
@@ -687,6 +705,7 @@ class DriveScanner:
         self.timing.switch(mode, self.controls.run_revisions[mode - 1])
         self.current_mode = mode
         self.active_epoch = self.controls.epochs[mode - 1]
+        self.report_stats(force=True)
         revision, anchor = self.controls.requests[mode - 1]
         key = str(mode)
         if revision != self.requests_seen[mode - 1]:
@@ -735,7 +754,6 @@ class DriveScanner:
     # SAVE POSITIONS FOR DRIVE SCANNER [
     def save_positions(self):
         self.flush_discoveries()
-        self.report_activity("Saving resume positions", self.storage_path, force=True)
         if self.pending_heavy:
             self.flush_heavy(save_position=True)
         else:
@@ -833,10 +851,16 @@ class DriveScanner:
         self.remembered.add(entry.id)
     # PERSIST THE SCANNED FILE ID TO PATH MAPPING ]
     # LOOK UP IMPORTED OR SAVED CHECKSUM BASELINES [
-    def directory_checksums(self, directory):
+    def directory_checksums(self, directory, *, active_path=None):
         if directory not in self.checksum_cache:
-            self.report_activity('Loading saved checksums for directory', directory, force=True)
-            result = self.store.checksum_directory(directory)
+            progress = self.checksum_progress or (lambda path: self.emit(('checksum_load', path)))
+            progress(active_path if active_path is not None else directory)
+            try:
+                self.report_activity('Loading saved checksums for directory', directory,
+                                     force=True, nonblocking=True)
+                result = self.store.checksum_directory(directory)
+            finally:
+                progress(None)
             self.checksum_cache[directory] = result
             if len(self.checksum_cache) > 32:
                 self.checksum_cache.popitem(last=False)
@@ -850,7 +874,7 @@ class DriveScanner:
                 node = db.get_child(node, part) if node else None
         if node is None or (not node.is_dir and not node.info.get('hash') and not node.info.get('hashinfo')):
             parent, _, name = path.rpartition('/')
-            files, directories = self.directory_checksums(parent)
+            files, directories = self.directory_checksums(parent, active_path=path)
             saved = files.get(path)
             if saved:
                 node = VFSNode(path, path.rsplit('/', 1)[-1], False,
@@ -873,20 +897,21 @@ class DriveScanner:
             return None, str(exc)
     # READ LOCAL FILE METADATA AND CAPTURE ERRORS ]
     # PUBLISH UPDATED FILE STATE TO SCANNER CONSUMERS [
-    def publish(self, db, entry, account=True):
+    def publish(self, db, entry, account=True, *, persisted=False):
         if isinstance(db, SQLiteDBAdapter) and self.current_mode == 3:
             self.pending_heavy[entry.id] = (entry, account, self.prepared_heavy.pop(entry.id, None))
             if len(self.pending_heavy) >= 128 or time.monotonic() - self.heavy_flush_at >= .25:
                 self.flush_heavy()
             return
-        self.publish_entry(db, entry, account)
+        self.publish_entry(db, entry, account, persisted=persisted)
 
     def publish_entry(self, db, entry, account=True, *, persisted=False):
-        new = entry.id not in self.entries
+        previous = self.entries.get(entry.id)
+        new = previous is None
         self.entries[entry.id] = entry
         if new and self.current_mode == 2 and self.checkpoints.get('2') is not None:
             self.checkpoints['2']['remaining'].append(entry.id)
-        if isinstance(db, SQLiteDBAdapter) and self.current_mode == 1:
+        if isinstance(db, SQLiteDBAdapter) and self.current_mode in (1, 2) and not persisted:
             self.pending_discoveries[entry.id] = entry
             if (len(self.pending_discoveries) >= 1024 or
                     time.monotonic() - self.discovery_flush_at >= 1.):
@@ -895,7 +920,8 @@ class DriveScanner:
             with db.write_transaction() if isinstance(db, SQLiteDBAdapter) else nullcontext():
                 self.remember(db, entry)
                 self.store.put('entry', entry.id, asdict(entry))
-        self.emit(('entry', entry))
+        if self.current_mode != 2 or previous != entry:
+            self.emit(('entry', entry))
         self.paths += 1
         if account and not entry.is_dir and self.current_mode:
             for rows in (self.mode_counts, self.mode_current):
@@ -909,7 +935,6 @@ class DriveScanner:
         """Commit completed hashes and states together; never hash or emit under lock."""
         if not self.pending_heavy:
             return
-        self.report_activity(f'Saving {len(self.pending_heavy)} checksum results', force=True)
         db = self.store.db
         batch = list(self.pending_heavy.values())
         newly_remembered = {entry.id for entry, _, _ in batch if entry.id not in self.remembered}
@@ -946,7 +971,6 @@ class DriveScanner:
         """Commit a bounded batch without holding a write lock during disk I/O."""
         if not self.pending_discoveries:
             return
-        self.report_activity(f"Saving {len(self.pending_discoveries)} discovered paths", force=True)
         db = self.store.db
         entries = list(self.pending_discoveries.values())
         # Read/serialize before taking the write lock. Compare in one query per
@@ -971,9 +995,13 @@ class DriveScanner:
             previous = existing_entries.get(entry.id)
             if previous is None or json.loads(previous) != value:
                 records.append(('entry', entry.id, json.dumps(value, sort_keys=True)))
-        with db.write_transaction():
-            db.conn.executemany('INSERT OR IGNORE INTO scan_paths VALUES (?, ?)', paths)
-            db.conn.executemany('INSERT OR REPLACE INTO scan_state VALUES (?, ?, ?)', records)
+        if paths or records:
+            changed = {identifier for identifier, _ in paths}
+            changed.update(identifier for _, identifier, _ in records)
+            self.report_activity(f'Saving {len(changed)} discovered paths', force=True)
+            with db.write_transaction():
+                db.conn.executemany('INSERT OR IGNORE INTO scan_paths VALUES (?, ?)', paths)
+                db.conn.executemany('INSERT OR REPLACE INTO scan_state VALUES (?, ?, ?)', records)
         self.remembered.update(entry.id for entry in entries)
         self.pending_discoveries.clear()
         self.discovery_flush_at = time.monotonic()
@@ -1127,8 +1155,9 @@ class DriveScanner:
                             is_dir=stat.S_ISDIR(disk_stat.st_mode) if disk_stat else old.is_dir,
                             size=(0 if disk_stat and stat.S_ISDIR(disk_stat.st_mode) else
                                   disk_stat.st_size if disk_stat else old.size))
-            self.report_stats(path=path, force=True)
-            self.emit(('entry', replace(entry, progress=0)))
+            if mode == 3:
+                self.report_stats(path=path, force=True)
+                self.emit(('entry', replace(entry, progress=0)))
             result = self.verify(entry, baseline, disk_stat, error)
             if self.excluded(path) or self.trashed(path):
                 self.prepared_heavy.pop(path, None)
@@ -1179,6 +1208,25 @@ class DriveScanner:
                 self.controls.requests[2][0] == self.requests_seen[2])
     # SCAN EXPERT FOR DRIVE SCANNER ]
     # DISCOVER FILES AND RESUME DIRECTORY TRAVERSAL [
+    def discovery_state(self, db, path, mode):
+        if mode not in (1, 2) or not isinstance(db, SQLiteDBAdapter):
+            return self.store.get('entry', path), False
+        if path in self.remembered:
+            return self.store.get('entry', path), True
+        if not self.paths_table_ready:
+            with db.write_transaction():
+                db.conn.execute('CREATE TABLE IF NOT EXISTS scan_paths (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE)')
+            self.paths_table_ready = True
+        row = db.conn.execute(
+            "SELECT s.value, p.id FROM scan_state AS s LEFT JOIN scan_paths AS p ON p.id=s.key "
+            "WHERE s.kind='entry' AND s.key=?", (path,)).fetchone()
+        if row is None:
+            return None, False
+        mapped = row[1] is not None
+        if mapped:
+            self.remembered.add(path)
+        return json.loads(row[0]), mapped
+
     def discover(self, db, mode=1, new_only=False):
         key = '1' if mode == 1 else '2-discovery'
         checkpoint = self.checkpoints.get(key)
@@ -1208,7 +1256,7 @@ class DriveScanner:
             baseline = (self.baseline(db, path, catalog=catalog_nodes.pop(path), resolved=True)
                         if path in catalog_nodes else self.baseline(db, path))
             self.report_activity('Loading saved file state', path)
-            saved = self.store.get('entry', path)
+            saved, mapped = self.discovery_state(db, path, mode)
             disk_stat, error = None, ''
             # Known directories must still be enumerated to find new descendants.
             if path and (baseline is None or baseline.is_dir or self.controls.read_known):
@@ -1230,15 +1278,21 @@ class DriveScanner:
                 if not self.enabled(mode):
                     break
                 if not is_dir and (not new_only or path not in self.entries):
-                    self.publish(db, entry, account=mode == 1)
+                    self.publish(db, entry, account=mode == 1, persisted=mapped and saved == asdict(entry))
             seen.add(path)
             stack.pop()
             if not path or is_dir:
                 self.report_activity("Listing catalog children", path)
                 children = {child.name: child for child in db.get_children(baseline)} if baseline and baseline.is_dir else {}
                 saved_files, saved_directories = self.directory_checksums(path)
-                for name in saved_directories | {key.rsplit('/', 1)[-1] for key in saved_files}:
-                    children.setdefault(name, self.baseline(db, path + '/' + name))
+                for child_path, state in saved_files.items():
+                    name = child_path.rsplit('/', 1)[-1]
+                    if name not in children:
+                        children[name] = VFSNode(child_path, name, False,
+                                                 size=state['size'], info={'hash': state['hash']})
+                for name in saved_directories:
+                    if name not in children:
+                        children[name] = VFSNode(path + '/' + name, name, True)
                 names = set(children)
                 enumerated = False
                 if not path:
@@ -1257,7 +1311,7 @@ class DriveScanner:
                         entry = replace(entry, state='directory', error=str(exc))
                 if path:
                     entry = replace(entry, state='empty' if enumerated and not names else 'directory')
-                    self.publish(db, entry, account=mode == 1)
+                    self.publish(db, entry, account=mode == 1, persisted=mapped and saved == asdict(entry))
                 for name in names:
                     catalog_nodes[path + '/' + name] = children.get(name)
                 stack.extend(path + '/' + name for name in sorted(names, reverse=True))

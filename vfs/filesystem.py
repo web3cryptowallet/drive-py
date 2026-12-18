@@ -40,6 +40,7 @@ class VirtualFS:
         self.image_paths = {}
         self._local_nodes = {}
         self.cwd = self.db.get_root()
+        self.load_image_paths()
 
     @staticmethod
     def _has_fragments(filename):
@@ -95,21 +96,67 @@ class VirtualFS:
         elif explicit:
             raise ValueError(f'Cannot open startup directory: {path}')
 
-    def assign_image_alias(self, image):
-        kind = image.source.suffix[1:].lower()
-        directory = str(image.source.parent)
+    def load_image_paths(self):
+        if not isinstance(self.db, SQLiteDBAdapter):
+            return
+        db = self.db
+        self.image_paths = {alias: (source, root) for alias, source, root in db.conn.execute(
+            'SELECT alias, source, root FROM image_file_paths')}
+        legacy = dict(db.conn.execute('SELECT alias, directory FROM image_paths'))
+        if not legacy:
+            return
+        roots = {node.id for node in db.get_children(db.get_root()) if is_image_path(node.id)}
+        if db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='scan_state'").fetchone():
+            roots.update(row[0] for row in db.conn.execute(
+                "SELECT key FROM scan_state WHERE kind='image_details'"))
+        for root in sorted(roots):
+            alias, _, filename = root.lstrip('/').partition(':')
+            if alias in legacy and filename and '/' not in filename:
+                self.register_image_path(os.path.join(legacy[alias], filename), root)
+
+    def register_image_path(self, source, legacy_root=None):
+        for alias, (known, root) in self.image_paths.items():
+            if known == source:
+                return alias, root
+        kind = os.path.splitext(source)[1].lower().lstrip('.')
         if isinstance(self.db, SQLiteDBAdapter):
-            alias = self.db.image_path_alias(kind, directory)
+            alias, root = self.db.image_file_path(kind, source, legacy_root)
         else:
-            paths = self.image_paths.setdefault(kind, {})
-            alias = paths.setdefault(directory, f'~fs-{kind}{len(paths)}')
-        image.use_alias(alias)
+            index = 0
+            while f'~fs-{kind}{index}' in self.image_paths:
+                index += 1
+            alias = f'~fs-{kind}{index}'
+            root = f'/{alias}:{os.path.basename(source)}'
+        self.image_paths[alias] = (source, root)
+        return alias, root
+
+    def assign_image_alias(self, image):
+        _, root = self.register_image_path(str(image.source))
+        image.use_catalog_root(root)
 
     def image_path_mappings(self):
-        if isinstance(self.db, SQLiteDBAdapter):
-            return dict(self.db.conn.execute('SELECT alias, directory FROM image_paths'))
-        return {alias: directory for paths in self.image_paths.values()
-                for directory, alias in paths.items()}
+        return {alias: source for alias, (source, _) in self.image_paths.items()}
+
+    def image_catalog_roots(self, source):
+        return [root for known, root in self.image_paths.values() if known == source]
+
+    def catalog_image(self, path):
+        return next((source for source, root in self.image_paths.values() if root == path), None)
+
+    def display_image_path(self, path):
+        root, _, relative = path.lstrip('/').partition('/')
+        for alias, (source, catalog_root) in self.image_paths.items():
+            if catalog_root == '/' + root:
+                return f'{alias}:{os.path.basename(source)}' + ('/' + relative if relative else '')
+        return path.lstrip('/')
+
+    def resolve_image_path(self, path):
+        root, _, relative = path.lstrip('/').partition('/')
+        alias, _, filename = root.partition(':')
+        mapping = self.image_paths.get(alias)
+        if mapping and (not filename or filename == os.path.basename(mapping[0])):
+            return mapping[1] + ('/' + relative if relative else '')
+        return '/' + path.lstrip('/')
 
     def image_for(self, path):
         if not path or not is_image_path(path):
@@ -120,6 +167,9 @@ class VirtualFS:
     def _parent(self, node):
         if node.id in self.images:
             return self.images[node.id].parent
+        source = self.catalog_image(node.id) if is_image_path(node.id) else None
+        if source:
+            return self.get_from_path(os.path.dirname(source))
         if node.parent_id is None:
             return None
         route = node.info.get('_navigation_path')
@@ -149,7 +199,7 @@ class VirtualFS:
         return node
 
     def _child(self, parent, name, *, catalog_lookup=None, catalog_root=None, stat_info=None):
-        if self.image_for(parent.id):
+        if is_image_path(parent.id):
             return self.get_from_path(parent.id + "/" + name)
         node = self._lookup_child(parent, name, catalog_lookup=catalog_lookup,
                                   catalog_root=catalog_root, stat_info=stat_info)
@@ -256,6 +306,8 @@ class VirtualFS:
                 if infos is not None:
                     infos[path] = image.info(path)
             return sorted(result, key=lambda item: (not item.is_dir, item.name))
+        if is_image_path(node.id):
+            return sorted(children.values(), key=lambda child: (not child.is_dir, child.name))
         # Bound catalog work by directories/namespaces, not by disk entry count.
         catalog_children = {node.id: children.copy()}
         catalog_root = self.db.get_root()
@@ -329,6 +381,15 @@ class VirtualFS:
                 if (child.parent_id == '' and child.name not in children
                         and child.name in (*aliases, '~:', '~0:')):
                     children[child.name] = child
+        if real:
+            for source, root in self.image_paths.values():
+                filename = os.path.basename(source)
+                if os.path.dirname(source) == real and filename not in stats:
+                    cached = self.db.get_child(catalog_root, root.lstrip('/'))
+                    if cached:
+                        children[filename] = VFSNode(
+                            canonical_parent + '/' + filename, filename, False, parent_id=node.id,
+                            info={'offline_image': cached.id, 'status': 'tracked'})
         if not node.id and os.name == 'posix':
             # A navigation entry, never a catalog insertion. Explicit : bypasses aliases.
             children.pop(':', None)
@@ -434,7 +495,7 @@ class VirtualFS:
         if not fullpath or fullpath == "/":
             return self.db.get_root()
         if is_image_path(fullpath):
-            fullpath = "/" + fullpath.lstrip("/")
+            fullpath = self.resolve_image_path(fullpath)
         image = self.image_for(fullpath)
         if image:
             try:

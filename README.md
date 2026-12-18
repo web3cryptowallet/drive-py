@@ -45,9 +45,16 @@ In this view,
 `plugin_dirs` for disk readers and image and FFmpeg extension labels.
 Open trusted `.img`, `.dd`, `.dmg`, `.vdi` or `.vmdk` images with **Enter**.
 The **↳** marks browsable images. The row shows **...opening** and the current stage.
-Browse guest files read-only and press **s** to catalog them under paths such as
-`~fs-vdi0:disk.vdi/guest/file`. **F7** shows the alias and its host directory.
-Use **..** to leave the image.
+Open a partition folder to browse guest files read-only. Detected partitions
+with unknown or unsupported filesystems are also listed. Press **s** to catalog
+them under paths such as `~fs-vdi0:disk.vdi/1-ext4/guest/file`. **F7** shows each alias and its image file. Select a mapping and press
+**Enter** to select that file in Files.
+Select **..** at the image root to see size and directory attributes above the reader,
+format version and partition
+details in Quickview. Quickview prompts for a password for supported encrypted
+volumes. A disconnected image marked with a red circle opens its saved file list after it has been cataloged.
+Use **..** to leave the image. Starting without a path restores the last image
+folder and selected row, using the saved catalog if the image is disconnected.
 Dissect detects each filesystem and selects its plugin. UDIF DMGs require
 `qemu-img` with DMG support and temporary space for a decoded copy.
 The list uses `fs::` for filesystem handlers and `ext::` for extension plugins.

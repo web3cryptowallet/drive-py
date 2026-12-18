@@ -285,9 +285,9 @@ except ImportError as exc:
 from drive import load_log
 from vfs import VirtualFS, aliases, disabled_prefixes, format_size, prefixes, get_stat_info
 from vfs.video_preview import VideoPreview, probe_media_type
-from vfs.image import image_open_progress
+from vfs.image import ImagePasswordRequired, image_open_progress, image_password
 from vfs.paths import is_image_path
-from vfs.paths import get_real_path
+from vfs.paths import get_real_path, get_stat_info
 from vfs.thumbnails import thumbnail, IMAGE_SUFFIXES, THUMBNAIL_SUFFIXES, MEDIA_SUFFIXES, VIDEO_SUFFIXES, AUDIO_SUFFIXES
 from vfs.scanner import (DriveScanner, FileMap, Pagination, ScanControls, ScanEntry,
                          ScanStats, ScanStore, ScanTiming)
@@ -675,6 +675,17 @@ def filename_end(text, width):
         used += cells
     return start
 
+def shorten_path(text, width):
+    text = safe_text(text)
+    if get_cwidth(text) <= width:
+        return text
+    if width <= 3:
+        return '.' * max(0, width)
+    left = (width - 3) // 3
+    right = width - 3 - left
+    return fit(text, left).rstrip() + '...' + text[filename_end(text, right):]
+
+
 def fit_filename(text, width):
     """Keep the filename ending when a tile cannot display its full name."""
     text = safe_text(text)
@@ -714,7 +725,7 @@ def bookmark_label(style, text, marked, offset=1):
             (style, text[offset + 1:])]
 # HIGHLIGHT ONLY THE BOOKMARK MARKER, RETAINING ROW BACKGROUND AND WIDTHS ]
 # MANAGE TITLE CONTROL [
-def file_content_preview(path, mode, width, height, *, offset=0, with_offset=False, image=None):
+def file_content_preview(path, mode, width, height, *, offset=0, with_offset=False, image=None, raw_partition=False):
     """Read one bounded file page and optionally return its next byte offset."""
     start = max(0, int(offset))
     width, height = max(1, width), max(1, height)
@@ -723,11 +734,15 @@ def file_content_preview(path, mode, width, height, *, offset=0, with_offset=Fal
     try:
         import stat
         info = image.stat(path) if image else os.stat(path)
-        if not stat.S_ISREG(info.st_mode):
+        if not (stat.S_ISREG(info.st_mode) or (raw_partition and image and image.is_partition(path))):
             return result(['Preview unavailable: not a regular file'[:width]], 0)
-        with (image.open(path) if image else open(path, 'rb')) as source:
+        if raw_partition and image:
+            stream = image.open_partition(path)
+        else:
+            stream = image.open(path) if image else open(path, 'rb')
+        with stream as source:
             opened = info if image else os.fstat(source.fileno())
-            if not stat.S_ISREG(opened.st_mode):
+            if not raw_partition and not stat.S_ISREG(opened.st_mode):
                 return result(['Preview unavailable: not a regular file'[:width]], 0)
             file_size = opened.st_size
             source.seek(start)
@@ -966,7 +981,13 @@ class FilesControl(UIControl):
             suffix = image_marker + status
             if suffix and available >= len(image_marker) + 1:
                 path_label = path_label.removesuffix(suffix)
-                status = fit(status, max(0, available - len(image_marker) - 1)).rstrip() if status else ''
+                status_width = max(0, available - len(image_marker) - 1)
+                indicator = browser.image_loading_indicator() if status else ''
+                if indicator and len(indicator) <= status_width:
+                    stage = status.removesuffix(indicator)
+                    status = fit(stage, status_width - len(indicator)).rstrip() + indicator
+                elif status:
+                    status = fit(status, status_width).rstrip()
                 available -= len(image_marker + status)
             else:
                 image_marker = status = ''
@@ -976,6 +997,8 @@ class FilesControl(UIControl):
                 label = label[:2] + 'B ' + label[2:]
             text_width = name_width - len(image_marker + status)
             label = fit(label, text_width)
+            if image_marker:
+                label = label.rstrip()
             fragments = []
             if label and (browser.display_mode != 3 or 'scan_symbol' in row or label[0] != row['label'][0]):
                 marker_style = (' fg:' + row.get('scan_activity_color', '#ffd700') if row.get('scan_active', False) else
@@ -986,8 +1009,15 @@ class FilesControl(UIControl):
                 fragments.extend(browser.exclusion_label(name_style, label, marked, row, 2))
             if image_marker:
                 fragments.append((base + ' class:image-enter', image_marker))
-                if status:
+            if status:
+                indicator = browser.image_loading_indicator()
+                if indicator and status.endswith(indicator):
+                    fragments.append((name_style, status[:-len(indicator)]))
+                    fragments.append((name_style + ' fg:#00bb55', indicator))
+                else:
                     fragments.append((name_style, status))
+            if image_marker:
+                fragments.append((base, ' ' * (text_width - get_cwidth(label))))
             files = row['dups'].strip('()') if row['node'].is_dir else '1'
             dups = '—' if row['node'].is_dir else row['dups'].strip('()')
             if row['name'] == '..':
@@ -1004,7 +1034,8 @@ class FilesControl(UIControl):
     # MOUSE HANDLER FOR FILES CONTROL [
     def mouse_handler(self, event):
         browser = self.browser
-        if getattr(browser, 'opening_image', None) is not None:
+        if (getattr(browser, 'opening_image', None) is not None
+                or getattr(browser, 'pending_image_password', None) is not None):
             return None
         if self.header:
             if (not browser.graphics_mode and event.event_type == MouseEventType.MOUSE_UP
@@ -1421,6 +1452,9 @@ class DriveBrowser:
         self.info = TextArea(read_only=True, scrollbar=True,
                              wrap_lines=Condition(lambda: not bool(self.info_paths)),
                              lexer=self.info_lexer, focus_on_click=True)
+        self.pending_image_password = None
+        self.image_password_input = TextArea(password=True, multiline=False,
+                                             prompt='Password  ', height=1)
         info_mouse_handler = self.info.control.mouse_handler
         info_click = {'last': None, 'time': 0., 'down': None}
         def focus_info_row(event):
@@ -1434,8 +1468,9 @@ class DriveBrowser:
                 now = time.monotonic()
                 down = info_click['down']
                 click = down is not None and down.y == event.position.y and abs(down.x - event.position.x) <= 1
-                if (click and path and not self.screen_stack and path == info_click['last']
-                        and 0 <= now - info_click['time'] < .3):
+                if (click and path and not self.screen_stack and (
+                        path == getattr(self, 'info_symlink_target', None) or
+                        (path == info_click['last'] and 0 <= now - info_click['time'] < .3))):
                     info_click['last'] = None
                     self.info.buffer.exit_selection()
                     self.open_duplicate()
@@ -1454,11 +1489,29 @@ class DriveBrowser:
         except (ValueError, TypeError):
             self.navigation_store.delete('ui', 'last_directory')
             saved_directory = {}
+        self.restore_image_location = None
         if path is None or not os.fspath(path).strip():
             if not isinstance(saved_directory, dict):
                 saved_directory = {}
             directory = saved_directory.get('directory')
-            if saved_directory.get('catalog_root') is True:
+            image_path = saved_directory.get('image_path')
+            if isinstance(image_path, str) and is_image_path(image_path):
+                image_root = '/' + image_path.lstrip('/').split('/', 1)[0]
+                source = self.vfs.catalog_image(image_root)
+                if source:
+                    selection = saved_directory.get('selection')
+                    if not isinstance(selection, str):
+                        selection = None
+                    if os.path.isfile(source):
+                        self.vfs.start_in_current_directory(os.path.dirname(source))
+                        self.restore_image_location = (image_path, selection, Path(source))
+                    else:
+                        cached = self.vfs.get_from_path(image_path)
+                        if cached is not None and cached.is_dir:
+                            self.vfs.cwd = cached
+            if is_image_path(self.vfs.pwd()) or self.restore_image_location:
+                pass
+            elif saved_directory.get('catalog_root') is True:
                 self.vfs.cwd = self.vfs.db.get_root()
             else:
                 try:
@@ -1499,7 +1552,8 @@ class DriveBrowser:
             if binding.handler.__name__ == '_ignore' and str(binding.keys[-1]) != 'Keys.Ignore':
                 bindings.add(*binding.keys, filter=fallback_filter)(unknown_key)
 
-        main_focused = Condition(lambda: not self.screen_stack and self.opening_image is None)
+        main_focused = Condition(lambda: not self.screen_stack and self.opening_image is None
+                                 and self.pending_image_password is None)
         files_focused = has_focus(self.control)
 
         # REGISTER KEYBOARD ACTIONS FOR DRIVE BROWSER [
@@ -1509,15 +1563,21 @@ class DriveBrowser:
                 bindings.add(key, filter=main_focused & (kwargs_filter if kwargs_filter is not None else Condition(lambda: True)), **kwargs)(handler)
         # REGISTER KEYBOARD ACTIONS FOR DRIVE BROWSER ]
 
+        password_focused = has_focus(self.image_password_input)
+        bindings.add('enter', filter=password_focused, eager=True)(
+            lambda event: self.submit_image_password())
+        bindings.add('escape', filter=password_focused, eager=True)(
+            lambda event: self.close_image_password())
+
         for key, action in [('s-left', -1), ('s-right', 1), ('s-home', 'start'), ('s-end', 'end'),
                             ('s-pageup', 'start'), ('s-pagedown', 'end')]:
             bindings.add(key, eager=True, filter=Condition(self.can_pan_filename))(lambda event, action=action: self.pan_filename(action))
 
-        bindings.add('x', eager=True, filter=Condition(lambda: not self.screen_stack))(lambda event: self.toggle_path_prefixes())
+        bindings.add('x', eager=True, filter=Condition(lambda: not self.screen_stack) & ~password_focused)(lambda event: self.toggle_path_prefixes())
         command_closed = Condition(lambda: not self.screen_stack or (not isinstance(self.screen_stack[-1][0], (PathCommandView, ConversionView, FilenameSearchView, NewFileView, TreeEditorView)) and not self.help_search_focused()))
-        bindings.add('b', eager=True, filter=command_closed)(lambda event: self.toggle_bookmark())
-        bindings.add('j', eager=True, filter=command_closed)(lambda event: self.push(BookmarksView(self)))
-        bindings.add('q', eager=True, filter=command_closed)(lambda event: self.request_quit())
+        bindings.add('b', eager=True, filter=command_closed & ~password_focused)(lambda event: self.toggle_bookmark())
+        bindings.add('j', eager=True, filter=command_closed & ~password_focused)(lambda event: self.push(BookmarksView(self)))
+        bindings.add('q', eager=True, filter=command_closed & ~password_focused)(lambda event: self.request_quit())
         bindings.add('c-c')(lambda event: self.request_quit())
         bindings.add('f10', eager=True)(lambda event: self.request_quit())
         bindings.add('f1', eager=True)(lambda event: self.show_context_help())
@@ -1612,11 +1672,17 @@ class DriveBrowser:
                     if b.handler is not unknown_key}
         self.plugin_sort_by_name = plugin_sort_by_name
         self.opening_image = None
+        self.image_open_seconds = None
         self.plugins = Plugins(plugin_dirs, {k.upper() if len(k) > 1 else k for k in reserved})
         for key in self.plugins.commands:
             bind([key.lower() if len(key) > 1 else key],
                  lambda event, key=key: self.run_plugin(key), filter=files_focused, eager=True)
-        self.refresh()
+        initial_selection = None
+        if self.restore_image_location:
+            initial_selection = self.restore_image_location[2].name
+        elif is_image_path(self.vfs.pwd()):
+            initial_selection = saved_directory.get('selection')
+        self.refresh(initial_selection)
         layout = HSplit([
             Window(TitleControl(self), height=1, style='class:header'),
             VSplit([
@@ -1649,6 +1715,9 @@ class DriveBrowser:
                                 Window(self.seek_control, height=1),
                             ]), filter=Condition(self.video_panel_visible)),
                             self.info,
+                            ConditionalContainer(self.image_password_input,
+                                filter=Condition(lambda: self.pending_image_password is not None)),
+
                         ]),
                         Window(width=1),
                     ]),
@@ -1675,6 +1744,7 @@ class DriveBrowser:
                                after_render=self.draw_native_preview)
         if hasattr(self.app.input, 'vt100_parser'):
             self.app.input.vt100_parser = KittyReplyFilter(self.app.input.vt100_parser)
+        self.app.pre_run_callables.append(self.start_saved_image)
         self.app.pre_run_callables.append(self.start_disk_monitor)
         self.app.pre_run_callables.append(self.start_conversions)
         self.app.pre_run_callables.append(self.start_history_writer)
@@ -1709,7 +1779,7 @@ class DriveBrowser:
     # FORMAT STARTUP DRIVE AND GLOBAL PATH PREFIXES [
     def display_path(self, path):
         if is_image_path(path):
-            return path.lstrip('/')
+            return self.vfs.display_image_path(path)
         local = self.original_path(path)
         result = local
         if self.show_path_prefixes:
@@ -1737,6 +1807,8 @@ class DriveBrowser:
     # FORMAT STARTUP DRIVE AND GLOBAL PATH PREFIXES ]
     # CONVERT DISPLAYED PREFIXES BACK TO STORED VFS IDENTITIES [
     def parse_display_path(self, path):
+        if is_image_path(path):
+            return self.vfs.resolve_image_path(path)
         if path.startswith(('@:', '~:')):
             return '/~:/' + path[2:].lstrip('/')
         key, separator, rest = path.partition(':/')
@@ -2253,7 +2325,7 @@ class DriveBrowser:
         return any(path == root or path.startswith(root.rstrip('/') + '/') for root in self.trashed_roots)
 
     def trash_selected(self, disk=False):
-        if self.vfs.image_for(self.vfs.pwd()):
+        if is_image_path(self.vfs.pwd()):
             self.show_notification("Disk images are read-only")
             return
         if self.screen_stack:
@@ -2270,6 +2342,12 @@ class DriveBrowser:
         # An explicitly selected ancestor already includes its descendants.
         roots = tuple(path for path in paths if not any(
             path.startswith(parent.rstrip('/') + '/') for parent in paths if parent != path))
+        def stored_node(path):
+            node = self.vfs.db.get_root()
+            for part in path.strip('/').split('/'):
+                node = self.vfs.db.get_child(node, part) if node else None
+            return node
+
         async def move():
             try:
                 # Finish worker writes before removing their baseline records.
@@ -2295,14 +2373,22 @@ class DriveBrowser:
                             self.action_history.add('queue remove', path)
                     present = os.path.exists(real)
                     if remove_db:
-                        archive = not present
-                        if disk and archive:
-                            stored = self.vfs.db.get_root()
-                            for part in path.strip('/').split('/'):
-                                stored = self.vfs.db.get_child(stored, part) if stored else None
-                            archive = stored is not None
-                        count += self.db_trash.move(path, archive=archive)
-                        self.action_history.add('reset scan info' if present else 'database trash', path)
+                        image_roots = []
+                        if not present:
+                            source = Path(real)
+                            kind = source.suffix.lower().lstrip('.')
+                            image_roots.extend(root for root in self.vfs.image_catalog_roots(real)
+                                               if stored_node(root))
+                            legacy = f'/fs-{kind}>:{source}'
+                            if kind and stored_node(legacy):
+                                image_roots.append(legacy)
+                        for image_root in image_roots:
+                            count += self.db_trash.move(image_root)
+                            self.action_history.add('database trash', image_root)
+                        if not image_roots or stored_node(path):
+                            archive = not present and (not disk or stored_node(path) is not None)
+                            count += self.db_trash.move(path, archive=archive)
+                            self.action_history.add('reset scan info' if present else 'database trash', path)
                 self.trashed_roots = self.db_trash.roots()
                 self.vfs._local_nodes = {key: value for key, value in self.vfs._local_nodes.items()
                                          if not any(key == root or key.startswith(root.rstrip('/') + '/') for root in roots)}
@@ -3148,7 +3234,14 @@ class DriveBrowser:
     def image_loading_status(self, row):
         if row['node'].id != getattr(self, 'opening_image', None):
             return ''
-        return self.image_progress
+        return self.image_progress + self.image_loading_indicator()
+
+    def image_loading_indicator(self):
+        elapsed = self.image_open_seconds
+        if elapsed is None:
+            return ''
+        frame = ('◐', '◓', '◑', '◒')[elapsed % 4]
+        return f' {frame} {elapsed}s'
 
     def file_list_path(self, row):
         cached = row.get('_display_label')
@@ -3163,7 +3256,7 @@ class DriveBrowser:
         if row['name'] != '..' and kind in ('audio', 'video'):
             label = ('♫ ' if kind == 'audio' else '▶ ') + label
         reader = self.plugins.readers.get(os.path.splitext(row['name'])[1].lower())
-        if not row['node'].is_dir and hasattr(reader, 'open_image') and not self.vfs.image_for(row['node'].id):
+        if not row['node'].is_dir and (row['node'].info.get('offline_image') or hasattr(reader, 'open_image')) and not self.vfs.image_for(row['node'].id):
             label += ' ↳'
         elif row.get('is_symlink') or (row['name'] != '..' and os.path.islink(get_real_path(row['node'].id))):
             label += ' ↗'
@@ -3279,7 +3372,10 @@ class DriveBrowser:
         notice = self.begin_working('Working… loading folder') if changing_directory else None
         try:
             result = self.refresh_rows(target, update_info=update_info, _entries=_entries, _infos=_infos)
-            if changing_directory and not self.vfs.image_for(self.vfs.pwd()):
+            if is_image_path(self.vfs.pwd()):
+                self.save_image_location()
+            elif changing_directory and not self.restore_image_location:
+                self.saved_image_location = None
                 self.navigation_store.put('ui', 'last_directory',
                     dict(directory=self.original_path(self.vfs.pwd()),
                          vfs_path=self.vfs.cwd.info.get('_navigation_path', self.vfs.pwd()),
@@ -3287,6 +3383,17 @@ class DriveBrowser:
             return result
         finally:
             self.end_working(notice)
+
+    def save_image_location(self):
+        path = self.vfs.pwd()
+        root = '/' + path.lstrip('/').split('/', 1)[0]
+        source = self.vfs.catalog_image(root)
+        if source:
+            state = dict(directory=os.path.dirname(source), image_path=path,
+                         selection=self.current_name())
+            if state != getattr(self, 'saved_image_location', None):
+                self.navigation_store.put('ui', 'last_directory', state)
+                self.saved_image_location = state
 
     def refresh_rows(self, target=None, *, update_info=True, _entries=None, _infos=None):
         if self.directory_empty_task is not None:
@@ -3361,7 +3468,9 @@ class DriveBrowser:
                     continue
             status = node.info.get('status', 'tracked') if name != '..' else 'tracked'
             exists = local_info.get('exists', False)
-            problem_file = not node.is_dir and not exists
+            disconnected = (name != '..' and not exists
+                            and bool(node.info.get('offline_image') or is_image_path(node.id)))
+            problem_file = not node.is_dir and not exists and not disconnected
             if problem_file and not self.show_problem_files:
                 continue
             indicator = 'green' if exists else 'red'
@@ -3378,7 +3487,7 @@ class DriveBrowser:
             count = (node.total_files if node.is_dir else
                      hash_counts.get(node.info.get('hashinfo'), 0))
             icon = self.file_icon({'name': name, 'node': node})
-            self.rows.append(dict(name=name, node=node, color=color, indicator=indicator, problem_file=problem_file, disk_missing=not exists,
+            self.rows.append(dict(name=name, node=node, color=color, indicator=indicator, problem_file=problem_file, disk_missing=not exists, disconnected=disconnected,
                                   listing_empty=listing_empty, is_symlink=local_info.get("is_symlink"),
                                   label=f'{marker} {icon} {name}',
                                   size=('-' if node.is_dir else format_size(node.size, 1).strip()),
@@ -3448,6 +3557,8 @@ class DriveBrowser:
             self.note_cursor_motion(refresh=True)
             self.grid_scroll_to_tile = None
             self.selected = selected
+            if is_image_path(self.vfs.pwd()):
+                self.save_image_location()
         if self.graphics_mode and selected in self.grid_positions:
             _, first, _, media = self.grid_positions[selected]
             if media:
@@ -3681,6 +3792,10 @@ class DriveBrowser:
         if row['name'] == '..':
             return row['label'][0]
         node = row['node']
+        if row.get('disconnected'):
+            row['indicator'] = 'red'
+            row.pop('scan_color', None)
+            return '○'
         if row.get('disk_missing'):
             row['indicator'] = 'red'
             row.pop('scan_color', None)
@@ -3818,9 +3933,13 @@ class DriveBrowser:
             self.action_history.add('chdir', self.vfs.pwd())
             self.refresh()
         else:
+            row = self.rows[self.selected] if name is not None else None
+            offline = row['node'].info.get('offline_image') if row else None
+            if offline and self.open_catalog_image(offline, name):
+                return
             self.show_info()
             reader = self.plugins.readers.get(os.path.splitext(name or '')[1].lower())
-            if reader and not self.vfs.image_for(self.vfs.pwd()):
+            if reader and not is_image_path(self.vfs.pwd()):
                 node = self.rows[self.selected]['node']
                 path = Path(get_real_path(node.id)).absolute()
                 if hasattr(reader, 'open_image'):
@@ -3832,21 +3951,76 @@ class DriveBrowser:
                 else:
                     self.push(PluginReaderView(self, reader, path))
 
-    async def open_disk_image(self, reader, path):
+    def open_catalog_image(self, root, name, selection=None):
+        node = self.vfs.get_from_path(root)
+        if node is None or not node.is_dir:
+            return False
+        self.history.append((self.vfs.pwd(), name))
+        self.vfs.cwd = node
+        self.refresh(selection)
+        return True
+
+    def close_image_password(self):
+        self.pending_image_password = None
+        self.image_password_input.buffer.reset()
+        self.app.layout.focus(self.control)
+        self.show_info()
+
+    def submit_image_password(self):
+        if self.pending_image_password is None:
+            return
+        reader, path, node_id, restore, history = self.pending_image_password
+        password = self.image_password_input.text
+        if not password:
+            return
+        self.close_image_password()
+        self.opening_image = node_id
+        self.image_progress = ' ...opening'
+        self.app.create_background_task(self.open_disk_image(reader, path, password, restore, history))
+
+    def start_saved_image(self):
+        saved = self.restore_image_location
+        if not saved:
+            return
+        self.restore_image_location = None
+        location, selection, path = saved
+        reader = self.plugins.readers.get(path.suffix.lower())
+        if hasattr(reader, 'open_image') and self.current_name() == path.name:
+            self.opening_image = self.rows[self.selected]['node'].id
+            self.image_progress = ' ...opening'
+            self.app.create_background_task(self.open_disk_image(reader.open_image, path,
+                                                                  restore=(location, selection)))
+        else:
+            self.open_catalog_image(location, path.name, selection)
+
+    async def open_disk_image(self, reader, path, password=None, restore=None, history=None):
         parent = self.vfs.cwd
         name = self.current_name()
+        timer_task = None
         try:
             loop = asyncio.get_running_loop()
 
+            async def tick_opening(start):
+                while True:
+                    await asyncio.sleep(1)
+                    self.image_open_seconds = int(loop.time() - start)
+                    self.app.invalidate()
+
+            self.image_open_seconds = 0
+            self.app.invalidate()
+            timer_task = self.app.create_background_task(tick_opening(loop.time()))
+
             def update(stage):
-                self.image_progress = ' ...opening · ' + stage
+                self.image_progress = ' ...' + stage
                 self.app.invalidate()
 
             def read():
                 token = image_open_progress.set(lambda stage: loop.call_soon_threadsafe(update, stage))
+                secret = image_password.set(password)
                 try:
                     return reader(path)
                 finally:
+                    image_password.reset(secret)
                     image_open_progress.reset(token)
 
             image = await background_call(read)
@@ -3854,18 +4028,74 @@ class DriveBrowser:
                 image.close()
                 return
             self.vfs.assign_image_alias(image)
+            self.navigation_store.put("image_details", image.root, image.details)
+            self.navigation_store.put("image_attributes", image.root,
+                dict(size=image.original.st_size, created=image.original.st_ctime,
+                     modified=image.original.st_mtime))
             existing = self.vfs.images.get(image.root)
             if existing:
                 image.close()
                 image = existing
-            image.parent = parent
+            image.parent = (self.vfs.get_from_path(str(path.parent)) or parent) if history else parent
             self.vfs.images[image.root] = image
+            target = image.node(image.root)
+            selection = None
+            if restore:
+                location, saved_selection = restore
+                candidate = self.vfs.get_from_path(location)
+                if candidate is None and location.startswith(image.root + '/'):
+                    partitions = [name for name in image.list(image.root)
+                                  if image.info(image.root + '/' + name)['is_dir']]
+                    relative = location[len(image.root):]
+                    if len(partitions) == 1 and relative.split('/')[1] != partitions[0]:
+                        candidate = self.vfs.get_from_path(image.root + '/' + partitions[0] + relative)
+                if candidate is not None and candidate.is_dir and self.vfs.image_for(candidate.id) is image:
+                    target, selection = candidate, saved_selection
+                elif history:
+                    self.release_unused_images()
+                    self.skip_image_history(history, location)
+                    return
+            if history:
+                self.restore_history_node(history[0], target, selection)
+                self.notify_skipped_history(history[2])
+                return
             self.history.append((self.vfs.pwd(), name))
-            self.vfs.cwd = image.node(image.root)
-            self.refresh()
+            self.vfs.cwd = target
+            self.refresh(selection)
+        except ImagePasswordRequired as exc:
+            if self.vfs.cwd.id == parent.id and self.current_name() == name and not self.screen_stack:
+                self.pending_image_password = (reader, path, self.opening_image, restore, history)
+                self.info.lexer = self.info_lexer
+                self.info.text = '\n'.join(safe_text(line) for line in [*exc.details, '', str(exc)])
+                self.info.buffer.cursor_position = 0
+                self.app.layout.focus(self.image_password_input)
+        except FileNotFoundError as exc:
+            if history:
+                node = self.vfs.get_from_path(restore[0])
+                if node is not None and node.is_dir:
+                    self.restore_history_node(history[0], node, restore[1])
+                    self.notify_skipped_history(history[2])
+                else:
+                    self.skip_image_history(history, restore[0])
+                return
+            if (restore and self.vfs.cwd.id == parent.id and self.current_name() == name
+                    and not self.screen_stack and self.open_catalog_image(restore[0], name, restore[1])):
+                return
+            if self.vfs.cwd.id != parent.id or self.current_name() != name or self.screen_stack:
+                return
+            for root in self.vfs.image_catalog_roots(str(path)):
+                if self.open_catalog_image(root, name):
+                    return
+            self.show_notification(f'Reader error: {safe_text(str(exc))}', error=True)
         except (Exception, SystemExit) as exc:
+            if history:
+                self.skip_image_history(history, restore[0])
+                return
             self.show_notification(f'Reader error: {safe_text(str(exc))}', error=True)
         finally:
+            if timer_task is not None:
+                timer_task.cancel()
+            self.image_open_seconds = None
             self.opening_image = None
             self.app.invalidate()
     # OPEN DRIVE BROWSER ]
@@ -3960,26 +4190,55 @@ class DriveBrowser:
         self.path_history.append(route)
         self.path_history_index = len(self.path_history) - 1
 
-    def navigate_history(self, step):
-        index = self.path_history_index + step
-        skipped = []
+    def restore_history_node(self, index, node, selection=None):
+        self.path_history_index = index
+        self.vfs.cwd = node
+        self.history.clear()
+        self.action_history.add('chdir', self.vfs.pwd())
+        self.restoring_path_history = True
+        try:
+            self.refresh(selection)
+        finally:
+            self.restoring_path_history = False
+        self.app.layout.focus(self.control)
+
+    def skip_image_history(self, history, path):
+        index, step, skipped = history
+        asyncio.get_running_loop().call_soon(
+            self.navigate_history, step, index + step, [*skipped, path])
+
+    def navigate_history(self, step, index=None, skipped=None):
+        if self.opening_image is not None or self.pending_image_password is not None:
+            return
+        index = self.path_history_index + step if index is None else index
+        skipped = [] if skipped is None else skipped
         while 0 <= index < len(self.path_history):
             path = self.path_history[index]
             node = self.vfs.get_from_path(path)
-            if node is not None and node.is_dir and (path == '/' or os.path.isdir(self.original_path(path))):
-                self.path_history_index = index
-                self.vfs.cwd = node
-                self.history.clear()
-                self.action_history.add('chdir', self.vfs.pwd())
-                self.restoring_path_history = True
-                try:
-                    self.refresh()
-                finally:
-                    self.restoring_path_history = False
-                self.app.layout.focus(self.control)
+            if is_image_path(path):
+                root = '/' + path.lstrip('/').split('/', 1)[0]
+                source = self.vfs.catalog_image(root)
+                reader = self.plugins.readers.get(Path(source).suffix.lower()) if source else None
+                if (not self.vfs.image_for(path) and source and os.path.isfile(source)
+                        and hasattr(reader, 'open_image')):
+                    self.opening_image = source
+                    self.image_progress = ' ...opening'
+                    self.app.create_background_task(self.open_disk_image(
+                        reader.open_image, Path(source), restore=(path, None),
+                        history=(index, step, skipped)))
+                    return
+                available = node is not None and node.is_dir
+            else:
+                available = (node is not None and node.is_dir and
+                             (path == '/' or os.path.isdir(self.original_path(path))))
+            if available:
+                self.restore_history_node(index, node)
                 break
             skipped.append(path)
             index += step
+        self.notify_skipped_history(skipped)
+
+    def notify_skipped_history(self, skipped):
         if skipped:
             self.show_notification('Unavailable paths skipped: ' + self.display_path(skipped[0]) +
                                    (' … ' + self.display_path(skipped[-1]) if len(skipped) > 1 else ''))
@@ -3987,7 +4246,9 @@ class DriveBrowser:
     def parent(self):
         if self.vfs.get('..') is None:
             return
-        name = self.vfs.get_cwd().name
+        cwd = self.vfs.get_cwd()
+        source = self.vfs.catalog_image(cwd.id) if is_image_path(cwd.id) else None
+        name = os.path.basename(source) if source else cwd.name
         self.vfs.enter('..')
         self.action_history.add('chdir', self.vfs.pwd())
         if self.history and self.history[-1][0] == self.vfs.pwd():
@@ -4037,8 +4298,11 @@ class DriveBrowser:
             self.end_quickview(token)
 
     def _show_info(self, directory=False, preview_node=None):
+        if self.pending_image_password is not None:
+            return
         self.quickview_duplicate_rows = None
         self.file_preview_range = None
+        self.partition_hex_visible = None
         self.preview_bookmark_path = None
         self.stop_video()
         self.video_epoch += 1
@@ -4056,6 +4320,7 @@ class DriveBrowser:
         self.info_lexer.colors = {}
         self.info_lexer.image_lines = {}
         self.info_paths = {}
+        self.info_symlink_target = None
         if directory and self.vfs.pwd() == "/":
             lines = [self.display_path('/'), "╭────────╮  drive.py v0.997", "│ ━━━━ ● │  File Manager",
                      "╰────────╯  Explore • Compare • Keep", "", "h: Open help view", "",
@@ -4086,11 +4351,46 @@ class DriveBrowser:
             self.info.buffer.cursor_position = 0
             return
         self.info.lexer = self.info_lexer
+        root = self.vfs.pwd()
+        image_source = self.vfs.catalog_image(root) if directory and is_image_path(root) else None
         if not self.rows and not directory and preview_node is None:
             self.info.text = self.display_path(self.vfs.pwd()) + '\n\nNo files.'
             return
         row = self.rows[self.selected] if self.rows else None
         node = preview_node if preview_node is not None else (self.vfs.get_cwd() if directory else row['node'])
+        if node.info.get('image_symlink'):
+            self.file_preview_node = node
+            image = self.vfs.image_for(node.id)
+            image_type = image.source.suffix[1:].upper() if image else 'image'
+            lines = [self.display_path(node.id), 'Symbolic link']
+            if image:
+                try:
+                    target, resolved = image.readlink(node.id)
+                except OSError as exc:
+                    lines.append(f'Link unavailable: {exc}')
+                else:
+                    self.append_symlink_target(lines, target, resolved,
+                                               missing=f'Target not in {image_type}')
+            self.info.text = '\n'.join(safe_text(line) for line in lines)
+            self.info.buffer.cursor_position = 0
+            return
+        if node.info.get('image_partition'):
+            self.file_preview_node = node
+            image = self.vfs.image_for(node.id)
+            lines = [self.display_path(node.id)]
+            lines.extend(image.partition_details.get(node.name, []) if image else [])
+            if node.info.get('unsupported_partition'):
+                lines.append('This partition cannot be browsed as files.')
+            if image and getattr(self, 'preview_override', None) == 'hex':
+                self.partition_hex_visible = node.id
+                lines.append('F3 hides raw hex.')
+                self.append_file_preview(lines, node, 'hex', image, raw_partition=True)
+            elif image:
+                lines.append('F3 opens raw hex.')
+            self.preview_override = None
+            self.info.text = '\n'.join(safe_text(line) for line in lines)
+            self.info.buffer.cursor_position = 0
+            return
         self.preview_bookmark_path = normalize_bookmark_path(node.id)
         suffix = os.path.splitext(node.name)[1].lower()
         defaults = self.navigation_store.get('ui', 'preview_formats')
@@ -4107,8 +4407,11 @@ class DriveBrowser:
         self.file_preview_mode = mode
         self.file_preview_node = node
 
-        info = self.vfs.get_full_info(node)
-        if not image:
+        if image_source:
+            info = get_stat_info(image_source) if image else self.navigation_store.get('image_attributes', root, {})
+        else:
+            info = self.vfs.get_full_info(node)
+        if not image and not image_source:
             self.load_media_type(node, info)
         self.video_audio_only = node.info.get('media_type') == 'audio'
         if not node.is_dir and os.path.splitext(node.name)[1].lower() not in IMAGE_SUFFIXES:
@@ -4125,11 +4428,12 @@ class DriveBrowser:
 
         self.preview_status_color = (
             'green' if info.get('exists') else 'red') if directory or preview_node is not None else row['indicator']
-        size = format_size(node.size, 0).strip()
+        size_bytes = info.get('size') if image_source else node.size
+        size = format_size(size_bytes, 0).strip() if size_bytes is not None else '—'
         disk_space = ''
         if info.get('exists'):
             try:
-                usage = shutil.disk_usage(get_real_path(node.id))
+                usage = shutil.disk_usage(image_source or get_real_path(node.id))
                 disk_space = f'Disk free: {scan_size(usage.free)} / {scan_size(usage.total)}'
             except OSError:
                 pass
@@ -4138,10 +4442,27 @@ class DriveBrowser:
                  'Modified: ' + timestamp('modified')]
         if disk_space:
             lines.insert(2, disk_space)
+        if image_source:
+            lines[0] += '/'
+            details = image.details if image else self.navigation_store.get('image_details', root, [])
+            lines.extend(['', *details] if image else ['', 'Disconnected · catalog entries', *details])
+            self.info.text = '\n'.join(safe_text(line) for line in lines)
+            self.info.buffer.cursor_position = 0
+            return
         if file_type:
             lines.insert(2, 'Type:   ' + file_type[0])
+        if not is_image_path(node.id):
+            local = self.original_path(node.info.get('_navigation_path', node.id))
+            if os.path.islink(local):
+                try:
+                    raw_target = os.readlink(local)
+                    resolved = os.path.realpath(local, strict=True)
+                except OSError:
+                    lines.append('Symbolic link target unavailable')
+                else:
+                    self.append_symlink_target(lines, raw_target, resolved)
         if not node.is_dir:
-            if not image and suffix in VIDEO_SUFFIXES | AUDIO_SUFFIXES and mode == defaults.get(suffix, 'hex'):
+            if info.get('exists') and not image and suffix in VIDEO_SUFFIXES | AUDIO_SUFFIXES and mode == defaults.get(suffix, 'hex'):
                 self.video_file_id = node.id
                 self.video_virtual_path = node.id
                 self.video_path = os.path.abspath(get_real_path(node.id))
@@ -4181,8 +4502,10 @@ class DriveBrowser:
                 preview_lines = ascii_image_preview(get_real_path(node.id), width, height,
                                                     color=True, native=native)
                 image_height = len(preview_lines) - 1
-                top = max(0, (height - image_height) // 2)
-                preview_lines = preview_lines[:1] + [''] * top + preview_lines[1:] + [''] * max(0, height - image_height - top)
+                if self.native_preview or (image_height > 0 and
+                                           not preview_lines[-1].startswith('Image preview unavailable')):
+                    top = max(0, (height - image_height) // 2)
+                    preview_lines = preview_lines[:1] + [''] * top + preview_lines[1:] + [''] * max(0, height - image_height - top)
                 for index, image_line in enumerate(preview_lines):
                     fragments = to_formatted_text(ANSI(image_line))
                     if index and not self.native_preview:
@@ -4192,21 +4515,7 @@ class DriveBrowser:
                     lines.append(''.join(text for _, text in fragments))
                 lines.append('')
             if mode in ('hex', 'string'):
-                height = 1 if self.video_path else max(1, min(30, self.app.output.get_size().rows - 18))
-                render = self.info.window.render_info
-                width = max(1, render.window_width - 1) if render else 36
-                size = self.app.output.get_size()
-                self.image_preview_geometry = (size.columns, size.rows, render.window_width if render else 37)
-                self.file_preview_width, self.file_preview_height = width, height
-                self.file_preview_offset = getattr(self, 'preview_offset_override', 0)
-                self.preview_offset_override = 0
-                self.file_preview_history = []
-                preview, self.file_preview_next = file_content_preview(
-                    get_real_path(node.id), mode, width, height,
-                    offset=self.file_preview_offset, with_offset=True, image=image)
-                lines.append('')
-                self.file_preview_range = (len(lines), len(lines) + height)
-                lines.extend(preview + [''] * (height - len(preview)))
+                self.append_file_preview(lines, node, mode, image)
             self.info_lexer.hash_lines.add(len(lines))
             hashes = node.info.get('hashinfo') or ''
             self.quickview_duplicate_node = node.id
@@ -4247,6 +4556,38 @@ class DriveBrowser:
         self.info.text = '\n'.join(safe_text(line) for line in lines)
         self.info.buffer.cursor_position = 0
     # SHOW INFO FOR DRIVE BROWSER ]
+    def append_symlink_target(self, lines, raw_target, resolved, *, missing='Target unavailable'):
+        lines.append(f'Target: {raw_target}')
+        if resolved:
+            self.info_symlink_target = resolved
+            self.info_paths[len(lines)] = resolved
+            self.info_lexer.colors[len(lines)] = 'green'
+            lines.append('↗ ' + self.display_path(resolved))
+        else:
+            lines.append(missing)
+
+    def append_file_preview(self, lines, node, mode, image, *, raw_partition=False):
+        self.file_preview_node, self.file_preview_mode = node, mode
+        height = 1 if self.video_path else max(1, min(30, self.app.output.get_size().rows - 18))
+        render = self.info.window.render_info
+        width = max(1, render.window_width - 1) if render else 36
+        size = self.app.output.get_size()
+        self.image_preview_geometry = (size.columns, size.rows, render.window_width if render else 37)
+        self.file_preview_width, self.file_preview_height = width, height
+        self.file_preview_offset = getattr(self, 'preview_offset_override', 0)
+        self.preview_offset_override = 0
+        self.file_preview_history = []
+        preview, self.file_preview_next = file_content_preview(
+            get_real_path(node.id), mode, width, height,
+            offset=self.file_preview_offset, with_offset=True, image=image, raw_partition=raw_partition)
+        lines.append('')
+        if self.file_preview_next > self.file_preview_offset:
+            self.file_preview_range = (len(lines), len(lines) + height)
+            lines.extend(preview + [''] * (height - len(preview)))
+        else:
+            # Keep the catalog duplicates just below the error or empty preview.
+            lines.extend(preview)
+
     def duplicate_heading(self):
         filtered, all_paths = self.quickview_duplicate_rows
         mode = 'filtered' if self.quickview_filter_duplicates else 'all'
@@ -4264,12 +4605,12 @@ class DriveBrowser:
         start = next((index for index, line in enumerate(lines) if line.startswith('Duplicates (')), None)
         if start is None:
             return
-        end = max(self.info_paths) + 1 if self.info_paths else start + 1
+        end = max((index + 1 for index in self.info_paths if index > start), default=start + 1)
         current = self.info_paths.get(self.info.buffer.document.cursor_position_row)
         self.quickview_filter_duplicates = not self.quickview_filter_duplicates
         filtered, all_paths = self.quickview_duplicate_rows
         rows = filtered if self.quickview_filter_duplicates else all_paths
-        self.info_paths = {}
+        self.info_paths = {index: path for index, path in self.info_paths.items() if index < start}
         self.info_lexer.colors = {index: color for index, color in self.info_lexer.colors.items()
                                   if index < start}
         replacement = [self.duplicate_heading()]
@@ -4354,7 +4695,7 @@ class DriveBrowser:
         text = text.strip()
         if text.startswith('cd '):
             text = text[3:].strip()
-        if text.startswith('~') and not text.startswith(('~:', '~0:', '~/')) and text != '~':
+        if text.startswith('~') and not is_image_path(text) and not text.startswith(('~:', '~0:', '~/')) and text != '~':
             text = os.path.expanduser(text)
         path = (text if text.startswith('/') else self.parse_display_path(text)) if text else '/'
         if not path.startswith('/'):
@@ -4417,7 +4758,8 @@ class DriveBrowser:
         rows, next_offset = file_content_preview(
             get_real_path(self.file_preview_node.id), self.file_preview_mode,
             self.file_preview_width, self.file_preview_height,
-            offset=target, with_offset=True, image=self.vfs.image_for(self.file_preview_node.id))
+            offset=target, with_offset=True, image=self.vfs.image_for(self.file_preview_node.id),
+            raw_partition=self.file_preview_node.info.get("image_partition", False))
         if not rows:
             return  # Keep the last visible page at EOF.
         if step > 0:
@@ -4465,7 +4807,14 @@ class DriveBrowser:
 
     def open_duplicate(self):
         path = self.selected_path()
+        link_target = getattr(self, 'info_symlink_target', None)
+        if not path and self.app.layout.has_focus(self.info) and link_target in self.info_paths.values():
+            path = link_target
         if not path:
+            return
+        if path == link_target:
+            if not self.go_path(path):
+                self.show_notification('Link target unavailable', error=True)
             return
         parent, _, name = path.rpartition('/')
         node = self.vfs.get_from_path(parent or '/')
@@ -4482,7 +4831,7 @@ class DriveBrowser:
         return main_help(self.display_mode) + self.plugins.help_lines()
 
     def run_plugin(self, key):
-        if self.vfs.image_for(self.vfs.pwd()):
+        if is_image_path(self.vfs.pwd()):
             self.show_notification('Disk images are read-only')
             return
         if key in self.plugins.new_files:
@@ -4583,6 +4932,9 @@ class DriveBrowser:
             image.close()
 
     def toggle_scanner(self):
+        if is_image_path(self.vfs.pwd()) and not self.vfs.image_for(self.vfs.pwd()):
+            self.show_notification("Image disconnected", error=True)
+            return
         if self.scanner_restart_task is not None and not self.scanner_restart_task.done():
             return
         scanner = next((scan for scan in self.scanners if not scan.closing), None)
@@ -4619,6 +4971,15 @@ class DriveBrowser:
 
     def cycle_file_preview(self):
         node = getattr(self, 'file_preview_node', None)
+        focused = self.rows[self.selected]['node'] if self.rows and self.app.layout.has_focus(self.control) else node
+        if focused is not None and focused.info.get('image_symlink'):
+            self.show_info(preview_node=focused)
+            return
+        if focused is not None and focused.info.get('image_partition'):
+            self.preview_override = (None if getattr(self, 'partition_hex_visible', None) == focused.id
+                                     else 'hex')
+            self.show_info(preview_node=focused)
+            return
         if node is None or node.is_dir or (self.app.layout.has_focus(self.control) and node.id != self.selected_path()):
             if self.rows and self.rows[self.selected]['name'] != '..':
                 self.show_info()
@@ -4861,7 +5222,7 @@ class DriveBrowser:
     # SELECTED PATH FOR DRIVE BROWSER ]
     # QUEUE REMOVE FOR DRIVE BROWSER [
     def confirm_queue_remove(self, *, all_checked=False):
-        if self.vfs.image_for(self.vfs.pwd()):
+        if is_image_path(self.vfs.pwd()):
             self.show_notification("Disk images are read-only")
             return
         if self.screen_stack:
@@ -5004,7 +5365,7 @@ def main_help(display_mode):
         '[#ff8800]x[/#ff8800]: Toggle prefixed / original filesystem paths (all screens)',
         '[#ff8800]z[/#ff8800]: Sort files: name → size → dups → dups-size → size-dups; click Name, Size, Files or Dups to sort, click again to reverse; directories first',
         '[#ff8800]Ctrl+S[/#ff8800] (Files): Quick filename prefix search; type to select, Ctrl+S/Down next, Up previous, Enter open best match · Esc finish',
-        '[#ff8800]F7[/#ff8800]: View drive paths and fragment move/total file counts and sizes · F7/Esc close',
+        '[#ff8800]F7[/#ff8800]: Drive paths and fragment statistics · Enter jumps to the selected path · F7/Esc close',
         '[#ff8800]b / j[/#ff8800]: Toggle selected file/directory bookmark / editable bookmarks (all screens)',
         'Bookmarks · 1–9 jump, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
         '[#ff8800]Ctrl+O[/#ff8800]: Open selected file/directory with the system default app',
@@ -6275,24 +6636,33 @@ class DriveMappingsView(PTScreen):
                         self.cached_statistics = json.loads(cached[0])
                     except (ValueError, TypeError):
                         pass
+        self.path_targets = {}
         represented = set()
         for source, mapping in sorted(prefixes.items()):
             alias, local = mapping['alias'], mapping['local']
             represented.add(alias)
+            if local != '0':
+                self.path_targets[len(self.lines)] = local
             self.lines.append(mapping_row(alias, source, local))
         for alias, local in sorted(aliases.items()):
             if alias not in represented:
+                if local != '0':
+                    self.path_targets[len(self.lines)] = local
                 self.lines.append(mapping_row(alias, '—', local))
         for source in sorted(disabled_prefixes):
             self.lines.append([('class:red class:literal', source), ('', ' → 0')])
+        self.path_targets.update({len(self.lines) + 2: browser.startup_path,
+                                  len(self.lines) + 3: '~0:/', len(self.lines) + 4: '/:'})
         self.lines += [[('', '')], [('class:header', 'Namespaces')],
                        [('ansicyan bold class:literal', '@:'), ('', ' → '), path_fragment(browser.startup_path)],
                        [('ansicyan bold class:literal', '~0:/'), ('', ' → '),
                         path_fragment(os.path.expanduser("~"))],
                        [('ansicyan bold class:literal', ':/'), ('', ' → '), path_fragment('/')],
                        ]
-        for alias, directory in sorted(browser.vfs.image_path_mappings().items()):
-            self.lines.append(mapping_row(alias + ":", "—", directory))
+        self.image_targets = {}
+        for alias, source in sorted(browser.vfs.image_path_mappings().items()):
+            self.image_targets[len(self.lines)] = source
+            self.lines.append(mapping_row(alias + ":", "—", source))
         self.fragment_start = len(self.lines)
         if self.fragment_settings is not None:
             paths = self.fragment_paths = {'/': db.db_path, **self.fragment_routes, **db.fragment_routes()}
@@ -6322,11 +6692,27 @@ class DriveMappingsView(PTScreen):
         table_bindings(self, self.table)
         horizontal_keys(self, self.horizontal)
         self.bind(['escape', 'f7'], self.close, eager=True)
+        self.bind(['enter'], self.jump_to_path, eager=True)
         self.container = Frame(HSplit([
             Window(self.table, right_margins=[ScrollbarMargin()], wrap_lines=False),
             Window(self.horizontal, height=1),
-            Window(FormattedTextControl('F7 / Esc: close'), height=1),
+            Window(FormattedTextControl('Enter: go to path · F7 / Esc: close'), height=1),
         ]), title='Drives', key_bindings=self.keys)
+
+    def jump_to_path(self):
+        image = self.image_targets.get(self.table.index)
+        if image:
+            if self.browser.go_path(os.path.dirname(image)):
+                self.browser.refresh(os.path.basename(image))
+                if self.browser.current_name() == os.path.basename(image):
+                    return
+            self.browser.show_notification('Image path unavailable', error=True)
+            return
+        path = self.path_targets.get(self.table.index)
+        if path is None:
+            return
+        if not self.browser.go_path(path):
+            self.browser.show_notification('Path unavailable', error=True)
 
     def display_lines(self):
         # Keep semantic loading strings intact while styling their individual glyphs.
@@ -8055,16 +8441,23 @@ class MapControl(UIControl):
             background = screen.backgrounds.get(index, '#000000')
             if expert_mode and index in screen.expert_blue:
                 background = '#0000ff'
-            if now - bucket.updated < 1:
+            if index == getattr(screen, 'checksum_loading', None):
+                symbol, color, background = 'C', '#ffffff', '#8b3700'
+            elif now - bucket.updated < 1:
                 symbol, color = scan_activity_frame(screen, now), '#ffffff'
                 deadline = min((int(now * 8) + 1) / 8, bucket.updated + 1)
                 background = '#ff0000'
+        elif index == getattr(screen, 'checksum_loading', None):
+            symbol, color, background = 'C', '#ffffff', '#8b3700'
         elif screen.follow_end and index == screen.selected:
             symbol, color = '>', '#ffffff'
+        if symbol == 'C' and getattr(screen, 'checksum_marker_pulse', False):
+            background = '#aa5500'
         style = f'fg:{color} bg:{background}'
         if index == screen.selected:
             style += ' bg:#00ffff fg:#000000 underline'
-        if index < len(screen.model.buckets) and screen.model.buckets[index].blacklisted:
+        if (index < len(screen.model.buckets) and screen.model.buckets[index].blacklisted
+                and index != getattr(screen, 'checksum_loading', None)):
             symbol = '!'
             style = ('bg:#00ffff underline' if index == screen.selected else 'bg:#000000') + ' fg:#ff5555'
             deadline = None
@@ -8083,6 +8476,9 @@ class MapControl(UIControl):
         self.columns, self.height = max(1, width), max(1, height)
         screen.fit(self.columns * self.height)
         count = len(screen.model.buckets)
+        if getattr(screen, 'checksum_loading_path', None) is not None:
+            screen.refresh_checksum_bucket()
+        loading = getattr(screen, 'checksum_loading', None)
         if screen.follow_end:
             screen.selected = count
         else:
@@ -8114,6 +8510,8 @@ class MapControl(UIControl):
         self.last_selected, self.last_count = screen.selected, count
         self.last_follow = screen.follow_end
 
+        viewport_anchor = loading if loading is not None else screen.selected
+        end_visible = screen.follow_end or loading == count
         self.renderer.frame += 1
         frame = self.renderer.frame
         now = time.monotonic()
@@ -8123,9 +8521,9 @@ class MapControl(UIControl):
         # FORMAT ONE VISIBLE DISPLAY ROW ]
 
         return UIContent(get_line=line,
-                         line_count=max(1, math.ceil((count + int(screen.follow_end)) / self.columns)),
-                         cursor_position=Point(x=screen.selected % self.columns,
-                                               y=screen.selected // self.columns), show_cursor=False)
+                         line_count=max(1, math.ceil((count + int(end_visible)) / self.columns)),
+                         cursor_position=Point(x=viewport_anchor % self.columns,
+                                               y=viewport_anchor // self.columns), show_cursor=False)
     # CREATE CONTENT FOR MAP CONTROL ]
     # MOUSE HANDLER FOR MAP CONTROL [
     def mouse_handler(self, event):
@@ -8275,6 +8673,12 @@ class ScannerView(PTScreen):
         self.requested_modes = {}
         self.mode_thread = None
         self.activity_log = deque(maxlen=2)
+        self.checksum_loading = None
+        self.checksum_loading_path = None
+        self.checksum_marker_time = float("-inf")
+        self.checksum_marker_update = None
+        self.checksum_marker_refresh = None
+        self.checksum_marker_pulse = False
         self.phase = 'Starting scanner'
         self.paused_modes = None
         self.stats = ScanStats(path=self.path)
@@ -8356,11 +8760,12 @@ class ScannerView(PTScreen):
         self.bind(['enter'], self.settings, filter=has_focus(self.limit) | has_focus(self.byte_limit))
         self.container = HSplit([
             Frame(HSplit([
-                Window(FormattedTextControl(lambda: [('', 'Drive map — '), ('class:literal', safe_text(self.browser.display_path(self.path)))]), height=1, style='class:header'),
+                Window(FormattedTextControl(self.map_title), height=1, style='class:header'),
                 Window(FormattedTextControl(self.controls_text), height=1),
                 Window(FormattedTextControl(self.summary), height=1),
-                Window(FormattedTextControl(lambda: self.path_fragments(self.stats_text())), height=2),
-                Window(FormattedTextControl(self.activity_text), height=3, wrap_lines=False),
+                Window(FormattedTextControl(lambda: self.path_fragments(self.stats_text())), height=3),
+                Window(FormattedTextControl(self.activity_text), height=3, wrap_lines=False,
+                       style='bg:#000000 fg:#dddddd'),
                 VSplit([Window(FormattedTextControl(' Paths/bucket '), width=len(' Paths/bucket ')),
                         self.limit, Window(FormattedTextControl(' MiB/bucket '), width=len(' MiB/bucket ')),
                         self.byte_limit, Window()], height=1),
@@ -8436,9 +8841,15 @@ class ScannerView(PTScreen):
         self.browser.scan_statistics.begin(self.storage_path, self.statistics_token,
                                           self.timing.statistics_snapshot()[0])
         self.start_projection()
+        loop = asyncio.get_running_loop()
+
+        def checksum_progress(path):
+            if not self.stop.is_set() and not loop.is_closed():
+                loop.call_soon_threadsafe(self.schedule_checksum_loading, path)
+
         scanner = DriveScanner(self.vfs.db, self.path, self.events, self.stop, controls=self.controls,
             timing=self.timing, scan_roots=self.scan_roots, storage_path=self.storage_path,
-            image=self.vfs.image_for(self.path),
+            image=self.vfs.image_for(self.path), checksum_progress=checksum_progress,
             entries=self.model.entries.values(),
             root_names=tuple(node.name for node in self.vfs.list_nodes(self.vfs.db.get_root())) if self.path == '/' else ())
         self.engine = scanner
@@ -8538,6 +8949,8 @@ class ScannerView(PTScreen):
                     self.browser.refresh_scan_symbols()
             elif kind == 'expert':
                 self.phase = 'Heavy expert — processing selected bucket'
+            elif kind == 'checksum_load':
+                self.set_checksum_loading(payload)
             elif kind == 'activity':
                 self.activity_log.append(safe_text(payload))
             elif kind == 'phase':
@@ -8545,6 +8958,65 @@ class ScannerView(PTScreen):
         if dirty_buckets:
             self.refresh_colors(dirty_buckets)
     # DRAIN ALL FOR SCANNER VIEW ]
+    def schedule_checksum_loading(self, path):
+        if self.stop.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        if self.checksum_marker_update is not None:
+            self.checksum_marker_update.cancel()
+            self.checksum_marker_update = None
+
+        def apply():
+            self.checksum_marker_update = None
+            if not self.stop.is_set():
+                self.checksum_marker_time = loop.time()
+                self.set_checksum_loading(path)
+                if path is None:
+                    if self.checksum_marker_refresh is not None:
+                        self.checksum_marker_refresh.cancel()
+                        self.checksum_marker_refresh = None
+                elif self.checksum_marker_refresh is None:
+                    self.checksum_marker_refresh = loop.call_later(1, self.redraw_checksum_marker, loop)
+
+        delay = self.checksum_marker_time + 1 - loop.time()
+        if delay > 0:
+            self.checksum_marker_update = loop.call_later(delay, apply)
+        else:
+            apply()
+
+    def redraw_checksum_marker(self, loop):
+        self.checksum_marker_refresh = None
+        if self.stop.is_set() or self.checksum_loading_path is None:
+            return
+        self.checksum_marker_pulse = not self.checksum_marker_pulse
+        self.refresh_checksum_bucket()
+        if self.checksum_loading is not None:
+            self.grid.mark_buckets({self.checksum_loading})
+        self.activity_display = None
+        self.invalidate()
+        self.checksum_marker_refresh = loop.call_later(1, self.redraw_checksum_marker, loop)
+
+    def set_checksum_loading(self, path):
+        self.checksum_loading_path = path
+        self.activity_display = None
+        self.refresh_checksum_bucket()
+        self.invalidate()
+
+    def refresh_checksum_bucket(self):
+        path = self.checksum_loading_path
+        index = None
+        while path is not None:
+            index = self.model.locations.get(path)
+            if index is not None or '/' not in path:
+                break
+            path = path.rpartition('/')[0]
+        if self.checksum_loading_path is not None and index is None:
+            index = len(self.model.buckets)
+        previous = self.checksum_loading
+        if previous != index:
+            self.checksum_loading = index
+            self.grid.mark_buckets({bucket for bucket in (previous, index) if bucket is not None})
+
     # UPDATE CATALOG FOR SCANNER VIEW [
     def update_catalog(self):
         # Only the projection worker publishes catalog snapshots. Discovery is
@@ -8693,6 +9165,12 @@ class ScannerView(PTScreen):
             return self.stop_task
         self.closing = True
         self.stop.set()
+        if self.checksum_marker_update is not None:
+            self.checksum_marker_update.cancel()
+            self.checksum_marker_update = None
+        if self.checksum_marker_refresh is not None:
+            self.checksum_marker_refresh.cancel()
+            self.checksum_marker_refresh = None
         self.controls.wake.set()
         self.projection_wake.set()
         # INSTALL COMPLETED BACKGROUND RESULTS [
@@ -9136,11 +9614,22 @@ class ScannerView(PTScreen):
                 f'{len(self.model.entries)} paths · {len(self.model.buckets)} buckets')
     # SUMMARIZE THE VISIBLE SCAN BUCKET ]
     # PRESERVE LITERAL PATH STYLES IN SCANNER STATUS TEXT [
+    def status_width(self):
+        return max(1, self.browser.app.output.get_size().columns - 2)
+
+    def map_title(self):
+        prefix = 'Drive map — '
+        path = shorten_path(self.browser.display_path(self.path), self.status_width() - get_cwidth(prefix))
+        return [('', prefix), ('class:literal', path)]
+
     def path_fragments(self, text):
-        for path in (safe_text(self.stats.path), safe_text(self.scope_path or '')):
+        for original in (self.stats.path, self.scope_path):
+            path = safe_text(original or '')
             if path and path in text:
                 before, after = text.split(path, 1)
-                return [('', before), ('class:literal', safe_text(self.browser.display_path(self.stats.path if path == safe_text(self.stats.path) else self.scope_path))), ('', after)]
+                reserved = get_cwidth(before.rsplit('\n', 1)[-1]) + get_cwidth(after.split('\n', 1)[0])
+                shown = shorten_path(self.browser.display_path(original), self.status_width() - reserved)
+                return [('', before), ('class:literal', shown), ('', after)]
         return [('', text)]
     # PRESERVE LITERAL PATH STYLES IN SCANNER STATUS TEXT ]
     # STATS TEXT FOR SCANNER VIEW [
@@ -9151,23 +9640,47 @@ class ScannerView(PTScreen):
                 break
             rate /= 1000
         first = min(self.map_window.vertical_scroll * self.grid.columns + 1, len(self.model.buckets)) if self.model.buckets else 0
-        scope = self.browser.scan_statistics_scope
-        rows = self.browser.scan_statistics.record(self.storage_path)[scope]
-        files, size, seconds = (sum(row[column] for row in rows) for column in range(3))
-        return (f'{scan_path_rate(self.stats.paths_per_second)} · {rate:.2f} {unit} · '
-                f'{scope.title()} {files:,} files / {scan_size(size)} / {format_elapsed(seconds)} · '
+        _, elapsed = self.timing.statistics_snapshot()
+
+        def mode_totals(mode):
+            if not mode:
+                return '—'
+            files, size = self.stats.mode_current[mode - 1]
+            label = ('Lite', 'Medium', 'Heavy')[mode - 1]
+            return f'{label} · {files:,} files / {scan_size(size)} / {format_elapsed(elapsed[mode - 1])}'
+
+        return (f'Current mode: {mode_totals(self.stats.mode)} · '
+                f'{scan_path_rate(self.stats.paths_per_second)} · {rate:.2f} {unit} · '
                 f'bucket {first}/{len(self.model.buckets)}\n'
+                f'Previous mode: {mode_totals(self.stats.previous_mode)}\n'
                 f'{"Scanning" if self.stats.active else "Last path"}: {safe_text(self.stats.path)}')
     # STATS TEXT FOR SCANNER VIEW ]
     # BUCKET SUMMARY FOR SCANNER VIEW [
     def activity_text(self):
+        now = time.monotonic()
+        width = self.status_width()
+        cached = getattr(self, 'activity_display', None)
+        if cached and width == cached[0] and now - cached[1] < .5:
+            return cached[2]
         engine = getattr(self, 'engine', None)
         if engine is None:
             current = 'Worker: starting scanner'
         else:
             started, message = engine.activity
-            current = f'Worker ({time.monotonic() - started:.1f}s): {safe_text(message)}'
-        return '\n'.join([current, *self.activity_log])
+            bucket = getattr(self, 'checksum_loading', None)
+            location = (f' · bucket {bucket + 1:,}' if bucket is not None and
+                        message.startswith('Loading saved checksums') else '')
+            current = f'Worker ({now - started:.1f}s{location}): {safe_text(message)}'
+        lines = []
+        for line in (current, *self.activity_log):
+            operation, separator, path = line.partition(' · ')
+            if separator:
+                prefix = operation + separator
+                line = prefix + shorten_path(path, width - get_cwidth(prefix))
+            lines.append(fit(line, width).rstrip())
+        text = '\n'.join(lines)
+        self.activity_display = width, now, text
+        return text
 
     def bucket_summary(self):
         bucket = self.selected_bucket()

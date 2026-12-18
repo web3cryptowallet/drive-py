@@ -1,5 +1,4 @@
 """Read-only disk image sessions shared by navigation and the scanner."""
-import base64
 from contextvars import ContextVar
 import io
 import json
@@ -17,11 +16,21 @@ from .nodes import VFSNode
 image_open_progress = ContextVar("image_open_progress", default=None)
 
 
+image_password = ContextVar("image_password", default=None)
+
+
+class ImagePasswordRequired(OSError):
+    def __init__(self, message, details):
+        super().__init__(message)
+        self.details = details
+
+
 class ImageFile(io.RawIOBase):
-    def __init__(self, image, path):
+    def __init__(self, image, path, action="read"):
         self.image = image
         self.path = path
         self.offset = 0
+        self.action = action
 
     def seek(self, offset, whence=0):
         if whence or offset < 0:
@@ -30,7 +39,7 @@ class ImageFile(io.RawIOBase):
         return offset
 
     def read(self, size):
-        data = base64.b64decode(self.image.request('read', self.path, self.offset, size))
+        data = self.image.request(self.action, self.path, self.offset, size)
         self.offset += len(data)
         return data
 
@@ -56,18 +65,20 @@ class DiskImage:
         self.lock = RLock()
         self.stats = {self.root: os.stat_result((stat.S_IFDIR, 0, 0, 1, 0, 0, 0, 0, 0, 0))}
         self.directories = {}
+        self.details = []
+        self.partition_details = {}
         self.process = subprocess.Popen(
             [python, Path(__file__).with_name('image_worker.py'), source, helper, *handlers],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._close = weakref.finalize(self, stop_reader, self.process)
         try:
+            self.process.stdin.write((json.dumps(image_password.get()) + "\n").encode())
             self.list(self.root)
         except BaseException:
             self.close()
             raise
 
-    def use_alias(self, alias):
-        root = '/' + alias + ':' + self.source.name
+    def use_catalog_root(self, root):
         self.stats = {root + path[len(self.root):]: value for path, value in self.stats.items()}
         self.directories = {root + path[len(self.root):]: value
                             for path, value in self.directories.items()}
@@ -90,18 +101,27 @@ class DiskImage:
                 raise OSError('Invalid image path')
             self.process.stdin.write((json.dumps([action, relative, offset, size]) + '\n').encode())
             self.process.stdin.flush()
-            pending = bytearray()
-            while True:
+            def read_chunk(limit=65536):
                 if not select.select([self.process.stdout], [], [], 60)[0]:
                     self.process.kill()
                     raise OSError('Image reader timed out')
-                chunk = self.process.stdout.read1(65536)
+                chunk = self.process.stdout.read1(limit)
                 if not chunk:
                     raise OSError('Image reader stopped')
-                pending.extend(chunk)
+                return chunk
+
+            pending = bytearray()
+            while True:
+                pending.extend(read_chunk())
                 while (end := pending.find(b'\n')) >= 0:
                     reply = json.loads(pending[:end])
                     del pending[:end + 1]
+                    if 'details' in reply:
+                        self.details = reply['details']
+                        continue
+                    if 'partition_details' in reply:
+                        self.partition_details = reply['partition_details']
+                        continue
                     if 'progress' not in reply:
                         break
                     update = image_open_progress.get()
@@ -110,8 +130,18 @@ class DiskImage:
                 else:
                     continue
                 break
+            if 'locked' in reply:
+                raise ImagePasswordRequired(reply['locked'], self.details)
             if 'error' in reply:
                 raise OSError(reply['error'])
+            if 'binary' in reply:
+                length = reply['binary']
+                if type(length) is not int or not len(pending) <= length <= size:
+                    self.process.kill()
+                    raise OSError('Invalid image reader payload length')
+                while len(pending) < length:
+                    pending.extend(read_chunk(min(65536, length - len(pending))))
+                return bytes(pending)
             return reply['data']
 
     def list(self, path):
@@ -145,10 +175,28 @@ class DiskImage:
     def node(self, path, catalog=None):
         info = self.info(path)
         parent, _, name = path.rpartition('/')
+        metadata = dict(catalog.info, status='tracked') if catalog else {'status': 'new'}
+        if info['is_symlink']:
+            metadata['image_symlink'] = True
+        if self.is_partition(path):
+            metadata['image_partition'] = True
+        if parent == self.root and stat.S_ISBLK(self.stat(path).st_mode):
+            metadata['unsupported_partition'] = True
         return VFSNode(path, name, info['is_dir'], parent_id=parent,
                        size=(catalog.size if catalog else 0) if info['is_dir'] else info['size'],
                        total_files=catalog.total_files if catalog else 0,
-                       info=dict(catalog.info, status='tracked') if catalog else {'status': 'new'})
+                       info=metadata)
+
+    def is_partition(self, path):
+        parent, _, name = path.rpartition('/')
+        return parent == self.root and name in self.partition_details
+
+    def readlink(self, path):
+        target, resolved = self.request('readlink', path)
+        return target, self.root + resolved if resolved else None
+
+    def open_partition(self, path):
+        return ImageFile(self, path, action="read_partition")
 
     def open(self, path):
         return ImageFile(self, path)

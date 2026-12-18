@@ -43,13 +43,17 @@ class SQLiteDBAdapter(BaseDBAdapter):
                 yield
 
     def create_tables(self):
-        print("sqlite: create tables")
         self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS image_paths (
                 alias TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
                 directory TEXT NOT NULL,
                 UNIQUE(kind, directory)
+            );
+            CREATE TABLE IF NOT EXISTS image_file_paths (
+                alias TEXT PRIMARY KEY,
+                source TEXT NOT NULL UNIQUE,
+                root TEXT NOT NULL UNIQUE
             );
             CREATE TABLE IF NOT EXISTS nodes (
                 id TEXT PRIMARY KEY,
@@ -75,16 +79,25 @@ class SQLiteDBAdapter(BaseDBAdapter):
                 VALUES ('', '', 1, 0, NULL, '{}')
             """)
 
-    def image_path_alias(self, kind, directory):
+    def image_file_path(self, kind, source, legacy_root=None):
         with self.write_transaction():
-            rows = dict(self.conn.execute(
-                'SELECT directory, alias FROM image_paths WHERE kind = ?', (kind,)))
-            if directory not in rows:
-                alias = f'~fs-{kind}{len(rows)}'
-                self.conn.execute('INSERT INTO image_paths VALUES (?, ?, ?)',
-                                  (alias, kind, directory))
-                return alias
-            return rows[directory]
+            existing = self.conn.execute(
+                'SELECT alias, root FROM image_file_paths WHERE source=?', (source,)).fetchone()
+            if existing:
+                return tuple(existing)
+            used = {row[0] for row in self.conn.execute('SELECT alias FROM image_file_paths')}
+            reserved = {row[0] for row in self.conn.execute('SELECT alias FROM image_paths')}
+            preferred = legacy_root.lstrip('/').partition(':')[0] if legacy_root else None
+            if preferred and preferred not in used:
+                alias = preferred
+            else:
+                index = 0
+                while f'~fs-{kind}{index}' in used | reserved:
+                    index += 1
+                alias = f'~fs-{kind}{index}'
+            root = legacy_root or f'/{alias}:{os.path.basename(source)}'
+            self.conn.execute('INSERT INTO image_file_paths VALUES (?, ?, ?)', (alias, source, root))
+            return alias, root
 
     def fragment_routes(self):
         """Read the authoritative active drive-to-database map without migrating."""
