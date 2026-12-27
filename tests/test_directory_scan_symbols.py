@@ -94,6 +94,7 @@ class DirectorySymbolsTests(unittest.TestCase):
     def test_completed_file_marker_uses_live_result_color(self):
         from vfs.scanner import ScanEntry
         browser = object.__new__(tui.DriveBrowser)
+        browser.trashed_roots = set()
         scanner = NS(closing=False, paused_modes=None,
                      controls=NS(modes=(False, False, True)),
                      stats=NS(active=True, path='/scan/file'),
@@ -153,6 +154,7 @@ class DirectorySymbolsTests(unittest.TestCase):
     def test_heavy_rotating_frames_in_files_and_map_keep_colors_and_width(self):
         from vfs.scanner import FileMap, ScanEntry
         browser = object.__new__(tui.DriveBrowser)
+        browser.trashed_roots = set()
         scanner = NS(closing=False, paused_modes=None, controls=NS(modes=(False, False, True)),
                      stats=NS(active=True, path='/scan/file'), model=FileMap())
         scanner.model.update(ScanEntry('/scan/file', '/scan/file', False))
@@ -186,6 +188,7 @@ class DirectorySymbolsTests(unittest.TestCase):
 
     def test_summary_boundaries_color_and_manual_snapshot(self):
         browser = object.__new__(tui.DriveBrowser)
+        browser.trashed_roots = set()
         def row(path, name):
             return dict(node=NS(id=path, is_dir=True), name=name, label='● 📁 ' + name, indicator='orange')
         browser.rows = [row('/scan/a', 'a'), row('/scan/ab', 'ab'), row('/scan', '..')]
@@ -198,13 +201,13 @@ class DirectorySymbolsTests(unittest.TestCase):
                                controls=NS(modes=(False, False, False)),
                                stats=NS(active=False, path=''))]
         browser.refresh_scan_symbols()
-        self.assertEqual(browser.scan_row_marker(browser.rows[0]), '●')
+        self.assertEqual(browser.scan_row_marker(browser.rows[0]), '◐')
         self.assertEqual(browser.rows[0]['indicator'], 'orange')
-        self.assertNotIn('scan_color', browser.rows[0])
+        self.assertEqual(browser.rows[0]['scan_color'], 'green')
         self.assertEqual(browser.scan_row_marker(browser.rows[1]), 'M')
         self.assertEqual(browser.scan_row_marker(browser.rows[2]), '●')
         entries['a'].state = 'verified'
-        self.assertEqual(browser.scan_row_marker(browser.rows[0]), '●')
+        self.assertEqual(browser.scan_row_marker(browser.rows[0]), '◐')
         browser.refresh_scan_symbols()
         self.assertEqual(browser.scan_row_marker(browser.rows[0]), '●')
         entries['a'].blacklisted = True
@@ -224,6 +227,7 @@ class DirectorySymbolsTests(unittest.TestCase):
 
     def test_rotation_tracks_active_descendants_without_aggregating(self):
         browser = object.__new__(tui.DriveBrowser)
+        browser.trashed_roots = set()
         scanner = NS(closing=False, paused_modes=None, controls=NS(modes=(True, False, False)),
                      stats=NS(active=True, path='/scan/a/nested/file'))
         browser.scanners = [scanner]
@@ -256,6 +260,7 @@ class DirectorySymbolsTests(unittest.TestCase):
 
     def test_file_rows_use_exact_scan_state_and_color(self):
         browser = object.__new__(tui.DriveBrowser)
+        browser.trashed_roots = set()
         browser.rows = [dict(node=NS(id=path, is_dir=False), name=path.rsplit('/', 1)[-1],
                              label='● 📄 file', indicator='green')
                         for path in ('/scan/file', '/scan/file-other', '/scan/missing')]
@@ -281,6 +286,7 @@ class DirectorySymbolsTests(unittest.TestCase):
 
     def test_live_file_state_and_rotation_without_reload(self):
         browser = object.__new__(tui.DriveBrowser)
+        browser.trashed_roots = set()
         entry = NS(state='unknown', blacklisted=False)
         scanner = NS(model=NS(entries={'/scan/file': entry}), closing=False, paused_modes=None,
                      controls=NS(modes=(True, False, False)),
@@ -305,6 +311,7 @@ class DirectorySymbolsTests(unittest.TestCase):
 
     def test_row_change_defers_work_and_redraws_immediately(self):
         browser = object.__new__(tui.DriveBrowser)
+        browser.vfs = NS(pwd=lambda: '/scan')
         browser.rows = [dict(name='one'), dict(name='two')]
         browser.selected = 0
         browser.video_player = None
@@ -364,3 +371,95 @@ class DirectorySymbolsTests(unittest.TestCase):
                 scanner.scan_once(fs.db)
             self.assertEqual(scanner.entries[directory].state, 'directory')
         self.assertEqual(ScanEntry('/f', '/f', False, state='empty').state, 'unknown')
+
+
+class LazyFolderTests(unittest.TestCase):
+    def test_breadth_first_and_priority_after_back(self):
+        for enter in (False, True):
+            scan = tui.LazyScan()
+            scan.visit('/r', ['/r/a', '/r/b'])
+            self.assertEqual(scan.take(), '/r/a')
+            scan.finish(1, ['/r/a/x'])
+            if enter:
+                scan.visit('/r/a', ['/r/a/x'])
+                scan.visit('/r', ['/r/a', '/r/b'])
+            order = []
+            while scan.pending:
+                path = scan.take()
+                order.append(path)
+                scan.finish(2, ['/r/a/x/y'] if path == '/r/a/x' else [])
+            self.assertEqual(order, ['/r/a/x', '/r/a/x/y', '/r/b'] if enter else
+                             ['/r/b', '/r/a/x', '/r/a/x/y'])
+            self.assertEqual(scan.coverage['/r/a'], tui.MIXED)
+            scan.visit('/r', ['/r/a', '/r/b'])
+            self.assertFalse(scan.pending)
+
+    def test_idle_disk_check_and_marker(self):
+        import asyncio
+        import tempfile
+        from prompt_toolkit.input import DummyInput
+        from prompt_toolkit.output import DummyOutput
+        from vfs import VirtualFS
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / 'folder'
+            folder.mkdir()
+            (folder / 'known').touch()
+            (folder / 'new').touch()
+            (folder / 'loop').symlink_to(folder)
+            browser = tui.DriveBrowser(VirtualFS({'files': {}}), path=root,
+                                       input=DummyInput(), output=DummyOutput())
+            index = next(i for i, r in enumerate(browser.rows) if r['name'] == 'folder')
+            def line():
+                return browser.control.create_content(80, 10).get_line(index)
+            original = tui.inspect_folder
+            with patch.object(browser.vfs.db, 'get_children', return_value=[NS(name='known')]):
+                with patch.object(tui, 'inspect_folder', side_effect=original) as probe:
+                    row = browser.rows[index]
+                    margin = browser.files.left_margins[0]
+                    def gutter():
+                        info = NS(displayed_lines=[index], ui_content=browser.control.create_content(80, 10))
+                        return ''.join(text for _, text in margin.create_margin(info, 1, 1))
+                    before = line()
+                    browser.lazy_scan.active = row['node'].id
+                    self.assertEqual(gutter(), '')
+                    self.assertEqual(line(), before)
+                    row['indicator'] = 'green'
+                    self.assertEqual(gutter(), '%')
+                    self.assertEqual(line()[0][1], '●')
+                    row['indicator'] = 'red'
+                    self.assertEqual(gutter(), '')
+                    row['indicator'] = 'orange'
+                    browser.lazy_scan.active = None
+                    asyncio.run(browser.check_folders())
+                    self.assertEqual(probe.call_count, 1)
+            self.assertEqual(line()[0][1], '◐')
+            self.assertIn('class:green', line()[0][0])
+            before = line()
+            browser.lazy_scan.active = row['node'].id + '/child'
+            self.assertEqual(gutter(), '%')
+            self.assertEqual(line(), before)
+
+    def test_saved_verification_without_open_scanner(self):
+        import asyncio
+        import tempfile
+        from prompt_toolkit.input import DummyInput
+        from prompt_toolkit.output import DummyOutput
+        from vfs import VirtualFS
+        from vfs.scanner import ScanStore
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / 'folder'
+            folder.mkdir()
+            (folder / 'known').touch()
+            (folder / 'new').touch()
+            fs = VirtualFS(None, 'sqlite', db_path=str(Path(root) / 'catalog.sqlite'))
+            try:
+                browser = tui.DriveBrowser(fs, path=root, input=DummyInput(), output=DummyOutput())
+                row = next(row for row in browser.rows if row['name'] == 'folder')
+                store = ScanStore(fs.db)
+                store.put('entry', row['node'].id + '/known', {'state': 'verified'})
+                fs.db.conn.commit()
+                asyncio.run(browser.check_folders())
+                self.assertEqual(browser.scan_row_marker(row), '◐')
+                self.assertIsNone(store.get('entry', row['node'].id + '/new'))
+            finally:
+                fs.db.conn.close()

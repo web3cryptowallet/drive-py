@@ -296,6 +296,7 @@ from vfs.scanner import (DriveScanner, FileMap, Pagination, ScanControls, ScanEn
 from vfs.conversion import (ConversionQueue, ConversionOptions, NETWORKS, RESOLUTIONS,
                             command as conversion_command, video_files as conversion_files, probe_media, parse_time)
 from vfs.scan_statistics import ScanStatistics
+from vfs.lazy_scan import LazyScan, inspect_folder, MIXED
 from vfs.directory_counts import DirectoryCounts, catalog_directory_counts
 from vfs.adapter.sqlite import SQLiteDBAdapter
 from vfs.history_index import HistoryIndex, HistoryRows
@@ -972,7 +973,8 @@ class FilesControl(UIControl):
             if expanded and not selected:
                 base += ' class:expanded-dir'
             name_style = base + ' class:literal' + (' class:expanded-dir-name' if expanded else '') + browser.scan_row_style(row)
-            prefix = browser.scan_row_marker(row) + ' ' + browser.file_icon(row) + ' '
+            marker = browser.scan_row_marker(row)
+            prefix = marker + ' ' + browser.file_icon(row) + ' '
             excluded = row['name'] != '..' and row['node'].is_dir and row['node'].id in browser.blacklist
             available = max(0, name_width - get_cwidth(prefix) - (2 if browser.bookmark_path(row) in browser.bookmarks else 0) - (2 if excluded else 0))
             path_label = browser.file_list_path(row)
@@ -1004,7 +1006,7 @@ class FilesControl(UIControl):
             fragments = []
             if label and (browser.display_mode != 3 or 'scan_symbol' in row or label[0] != row['label'][0]):
                 marker_style = (' fg:' + row.get('scan_activity_color', '#ffd700') if row.get('scan_active', False) else
-                                ' class:' + ('green' if label[0] == '·' else row.get('scan_color', row['indicator'])))
+                                ' class:' + ('green' if label[0] in ('·', '◐') else row.get('scan_color', row['indicator'])))
                 fragments.append((base + marker_style, label[0]))
                 fragments.extend(browser.exclusion_label(name_style, label[1:], marked, row))
             else:
@@ -1080,6 +1082,36 @@ class FilesWindow(Window):
         super().write_to_screen(screen, mouse_handlers, write_position,
                                 parent_style, erase_bg, z_index)
 # RESERVE MAP COLUMNS FROM THE CURRENT PANE GEOMETRY BEFORE RENDERING ]
+class FolderActivityMargin(Margin):
+    """Use the Files pane's existing padding at column -1."""
+    def __init__(self, browser):
+        self.browser = browser
+
+    def get_width(self, get_ui_content):
+        return 1
+
+    def create_margin(self, window_render_info, width, height):
+        browser = self.browser
+        active = browser.lazy_scan.active
+        if not active or browser.graphics_mode:
+            return []
+        result = []
+        for y, index in enumerate(window_render_info.displayed_lines):
+            if y:
+                result.append(('', '\n'))
+            if index >= len(browser.rows):
+                continue
+            row = browser.rows[index]
+            node = row['node']
+            if (row['name'] == '..' or not node.is_dir or
+                    not (active == node.id or active.startswith(node.id + '/'))):
+                continue
+            style, marker = window_render_info.ui_content.get_line(index)[0][:2]
+            if marker in ('●', '◐') and 'class:green' in style.split():
+                result.append(('fg:#ffd700', '%'))
+        return result
+
+
 # SHOW FULL LISTING THUMBNAIL COVERAGE IN A FIXED HEIGHT RIGHT MARGIN [
 class PreviewMapMargin(Margin):
     def __init__(self, browser):
@@ -1460,6 +1492,8 @@ class DriveBrowser:
         self.scanners = []
         self.scanner_restart_task = None
         self.scan_statistics = ScanStatistics(self.vfs.db)
+        self.lazy_scan = LazyScan()
+        self.lazy_task = None
         self.directory_counts = DirectoryCounts(self.vfs.db)
         self.directory_count_pending = {}
         self.directory_count_task = None
@@ -1475,7 +1509,8 @@ class DriveBrowser:
         self.file_count_width = 6
         self.metadata_widths = (5, 7)
         self.control = FilesControl(self)
-        self.files = FilesWindow(self, self.control, right_margins=[PreviewMapMargin(self), ScrollbarMargin()],
+        self.files = FilesWindow(self, self.control, left_margins=[FolderActivityMargin(self)],
+                            right_margins=[PreviewMapMargin(self), ScrollbarMargin()],
                             wrap_lines=False, always_hide_cursor=True)
         self.filename_slider = HorizontalBar(FilenameViewport(self))
         self.filename_search = None
@@ -1722,16 +1757,15 @@ class DriveBrowser:
         layout = HSplit([
             Window(TitleControl(self), height=1, style='class:header'),
             VSplit([
-                PathBorderFrame(self, VSplit([
-                    Window(width=1),
-                    HSplit([
-                        Window(FilesControl(self, header=True), height=1,
-                               style='class:table-header',
-                               right_margins=[ScrollbarMargin()], always_hide_cursor=True),
-                        self.files,
-                        DynamicContainer(lambda: self.filename_search.field if self.filename_search
-                                         else self.filename_slider_window),
-                    ]),
+                PathBorderFrame(self, HSplit([
+                    VSplit([Window(width=1),
+                            Window(FilesControl(self, header=True), height=1,
+                                   style='class:table-header',
+                                   right_margins=[ScrollbarMargin()], always_hide_cursor=True)], height=1),
+                    self.files,
+                    VSplit([Window(width=1),
+                            DynamicContainer(lambda: self.filename_search.field if self.filename_search
+                                             else self.filename_slider_window)], height=1),
                 ]), style='class:files-pane',
                       width=lambda: Dimension.exact(get_app().output.get_size().columns // 2)),
                 Frame(HSplit([
@@ -1788,6 +1822,7 @@ class DriveBrowser:
         self.app.pre_run_callables.append(self.start_conversions)
         self.app.pre_run_callables.append(self.start_history_writer)
         self.app.pre_run_callables.append(self.start_directory_counts)
+        self.app.pre_run_callables.append(self.start_lazy_scan)
     # INITIALIZE DRIVE BROWSER ]
     # OVERLAY TRANSIENT NOTIFICATIONS WITHOUT RESERVING A SCREEN ROW [
     def popup_layout(self, content):
@@ -3554,8 +3589,15 @@ class DriveBrowser:
             if (isinstance(self.vfs.db, SQLiteDBAdapter) and not row['node'].total_files
                     and path not in self.directory_counts.saved and path not in self.directory_counts.observed):
                 self.directory_count_pending[path] = row['node'].id
+        cwd = self.vfs.cwd.id
+        self.lazy_scan.visit(cwd if not is_image_path(cwd) else '', (
+            row['node'].id for row in self.directory_size_rows.values()
+            if row['node'].name == row['name'] and not row['disk_missing']
+            and not row['is_symlink'] and not row['listing_empty']))
         if hasattr(self, 'app'):
             self.start_directory_counts()
+            if defer_empty:
+                self.start_lazy_scan()
         self.refresh_scan_symbols()
         if empty_pending:
             self.start_empty_directory_checks(empty_pending)
@@ -3779,6 +3821,42 @@ class DriveBrowser:
 
         self.directory_empty_task = self.app.create_background_task(check())
 
+    def start_lazy_scan(self):
+        if self.lazy_scan.pending and (self.lazy_task is None or self.lazy_task.done()):
+            self.lazy_task = self.app.create_background_task(self.check_folders())
+
+    async def check_folders(self):
+        scan = self.lazy_scan
+        db = self.vfs.db
+        while scan.pending:
+            await self.wait_cursor_idle()
+            if any(s.stats.active and not s.closing and s.paused_modes is None
+                   and any(s.controls.modes) for s in self.scanners):
+                await asyncio.sleep(.2)
+                continue
+            path = scan.take()
+            self.app.invalidate()
+            mask, children = 0, []
+            if not (self.excluded_directory(path) or self.is_trashed(path) or is_image_path(path)):
+                databases = ()
+                known = set()
+                if isinstance(db, SQLiteDBAdapter) and db.db_path != ':memory:':
+                    databases = (db.db_path, *set(getattr(db, 'routes', {}).values()))
+                else:
+                    from types import SimpleNamespace
+                    known = {node.name for node in db.get_children(SimpleNamespace(id=path))}
+                excluded = set(self.trashed_roots)
+                if self.blacklist_enabled:
+                    excluded.update(self.blacklist)
+                try:
+                    mask, children = await background_call(
+                        inspect_folder, path, databases, known, excluded)
+                except (OSError, sqlite3.Error):
+                    pass
+            scan.finish(mask, children)
+            self.app.invalidate()
+            await asyncio.sleep(.01)
+
     def start_directory_counts(self):
         if (not self.directory_count_pending or
                 self.directory_count_task is not None and not self.directory_count_task.done()):
@@ -3871,6 +3949,10 @@ class DriveBrowser:
                 row['scan_active'] = True
                 row['scan_activity_color'] = '#af5fff' if scan_activity_mode(scanner) == 2 else '#ffd700'
                 return scan_activity_frame(scanner, time.monotonic())
+        lazy = getattr(self, 'lazy_scan', None)
+        if node.is_dir and lazy and symbol not in ('!', 'M', '·') and row.get('scan_color') != 'red':
+            if lazy.coverage.get(node.id) == MIXED:
+                return '◐'
         return row['label'][0] if symbol == '?' else symbol
 
     def refresh_scan_symbols(self):
@@ -3903,6 +3985,10 @@ class DriveBrowser:
                 continue
             state = next(state for state in states if mask & bits[state])
             symbol = SCAN_STATES[state][0]
+            if (targets[path]['node'].is_dir and state in ('new', 'unknown')
+                    and mask & bits['verified']):
+                symbol = '◐'
+                targets[path]['scan_color'] = 'green'
             if mask & (1 << len(states)):
                 symbol = '!'
             if symbol == '·':
@@ -5449,6 +5535,8 @@ def main_help(display_mode):
     ])
     return [
         '[bold]Legend — current display mode[/bold]', *legend,
+        '[green]◐[/green] Folder contains scanned and unscanned entries',
+        '[yellow]%[/yellow] Left margin of a green folder while checking its subtree',
         '[dark_orange]?[/dark_orange] Maybe available; available last time',
         '[red]R[/red] In remove queue',
         '[red]D[/red] Deleted',

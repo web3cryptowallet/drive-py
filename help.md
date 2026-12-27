@@ -518,6 +518,13 @@ continue while it is open.
 
 ### Background drive scanning
 
+When the drive scanner is idle, Files checks folders one level at a time.
+A gold **%** in the left margin beside a green **●** or **◐** means Files
+is checking that folder or a descendant. A green **◐** means the tree contains both known and unscanned
+entries. Opening a folder gives its whole subtree priority, even after you
+go back. Files remembers progress for this session. These checks read names
+and saved scan results without hashing files or adding them to the catalog.
+
 Files table files show their matching scan entry’s live symbol without reloading;
 the active file shows a gold activity marker (Heavy: `◐ ◓ ◑ ◒`;
 Lite/Medium: `\ | / -`). Directories show
