@@ -210,7 +210,7 @@ path. Bookmarks, tags and cursor position persist in `.bookmarks.json`.
 | Shift+Left / Shift+Right | Cycle tag tabs |
 | 0 | Show all tags |
 | Tab | Reach Number and press Enter to open a visible row by number |
-| Alt+1–9 | Toggle that tag on the current bookmark, even when other rows are marked. Each bookmark can have multiple tags |
+| Alt+1–9 | If the topmost marked row has the tag, remove it from all marked rows. Otherwise add it to all marked rows. If nothing is marked, toggle it on the current row |
 | u | Show bookmarks with no tags, or toggle the ungrouped tab in multi mode |
 | Backtick (`` ` ``) or v | Switch between the lowest tag digit (blank if untagged) and nine tag positions. The mode survives restarts |
 | 1–9 | Select one group in compact mode or toggle individual groups in multi mode |

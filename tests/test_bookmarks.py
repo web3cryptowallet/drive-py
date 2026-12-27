@@ -101,8 +101,11 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(menu.visible, ['/other', '/nine', '/gap', '/both'])
             menu.set_tab('9')
             self.assertEqual(menu.visible, ['/other', '/gap'])
+            menu.mark('+')
             menu.toggle_tag('2')
-            self.assertEqual(len(menu.visible), 1)
+            self.assertFalse(menu.visible)
+            self.assertFalse(menu.marked)
+            self.assertEqual(reopen().visible, [])
             self.assertNotIn('u', set().union(*menu.browser.bookmark_tags.values()))
 
     async def test_bookmark_tabs_without_ctrl_digits(self):
@@ -298,10 +301,21 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(menu.marked)
                 await send('\x1b[2~ ')
                 self.assertEqual(menu.marked, set(paths[1:3]))
-                await send('\x1b3')
-                self.assertEqual(browser.bookmark_tags[paths[2]], {'3'})
-                self.assertEqual(browser.bookmark_tags[paths[1]], {'1', '2'})
-                await send('\x1b[A\x1b3\x1b[1;2C')
+                await send('\x1b[B\x1b3')
+                self.assertEqual(menu.current(), paths[3])
+                self.assertEqual(browser.bookmark_tags, {paths[1]: set('123'), paths[2]: {'3'}})
+                self.assertEqual(json.loads(self.bookmark_file.read_text())['tags'],
+                                 {paths[1]: '123', paths[2]: '3'})
+                await send('\x1b1')
+                self.assertEqual(browser.bookmark_tags, {paths[1]: set('23'), paths[2]: {'3'}})
+                self.assertEqual(menu.marked, set(paths[1:3]))
+                # Add 1 to the lower row, then mark bottom-up with the cursor below both.
+                await send('-\x1b[A\x1b1 \x1b[A \x1b[B\x1b[B')
+                self.assertEqual(browser.bookmark_tags, {paths[1]: set('23'), paths[2]: set('13')})
+                await send('\x1b1')
+                self.assertEqual(json.loads(self.bookmark_file.read_text())['tags'],
+                                 {paths[1]: '123', paths[2]: '13'})
+                await send('-\x1b[A\x1b1\x1b[A\x1b[1;2C')
                 self.assertEqual(menu.visible, [paths[1]])
                 self.assertFalse(menu.marked)
                 await send('\x1b[1;2D')

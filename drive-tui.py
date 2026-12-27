@@ -5416,7 +5416,7 @@ def main_help(display_mode):
         '[#ff8800]Ctrl+S[/#ff8800] (Files): Quick filename prefix search; type to select, Ctrl+S/Down next, Up previous, Enter open best match · Esc finish',
         '[#ff8800]F7[/#ff8800]: Drive paths and fragment statistics · Enter jumps to the selected path · F7/Esc close',
         '[#ff8800]b / j[/#ff8800]: Toggle selected file/directory bookmark / editable bookmarks (all screens)',
-        'Bookmarks · 1–9 select groups, ` switches tag mode, * inverts marks, u ungrouped, Alt+1–9 toggles tags, 0 shows all, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
+        'Bookmarks · 1–9 select groups, ` switches tag mode, * inverts marks, u ungrouped, Alt+1–9 toggles tags on marked or current bookmarks, 0 shows all, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
         '[#ff8800]Ctrl+O[/#ff8800]: Open selected file/directory with the system default app',
         '[#ff8800]f[/#ff8800] (Files or Quick View focus): Toggle real-path filtered/all duplicates; shown/total excludes selected path, all mode retains its aliases',
         'Quick View duplicates: click a row or Tab to info; Up/Down select duplicate rows, PageUp/PageDown move ten duplicates, Home/End select first/last; Shift+PageUp/PageDown move the hex/string file offset; Right/Enter or double-click jumps to the duplicate, Left returns to Files. Without duplicates, text scrolls normally.',
@@ -6293,7 +6293,7 @@ class BookmarksView(PTScreen):
                 ('Ctrl+F', 'Open the folder or reveal the file in the desktop file manager'),
                 ('e', 'Edit path and save with Enter'), ('p', 'Play or stop preview'),
                 ('o', 'Remember online-only filtering. Green shows online targets, green and red show all drives.'), ('x', 'Toggle path prefixes')],
-            'Tags': [('0', 'All bookmarks'), ('u', 'Ungrouped bookmarks without any tags'), ('Alt+1–9', 'Toggle tag on current bookmark'),
+            'Tags': [('0', 'All bookmarks'), ('u', 'Ungrouped bookmarks without any tags'), ('Alt+1–9', 'Toggle the first marked row’s tag and apply its new state to all marks. With no marks, toggle the current row.'),
                      ('Shift+Left Shift+Right', 'Cycle tabs or click a tab to open it directly.'),
                      ('1–9', 'Select a group or toggle groups in multi mode. Show matches from any active group.'),
                      ('Shift+1–7,9', 'Invert marks for this tag. For 8, select only group 8 and press *.'),
@@ -6435,11 +6435,19 @@ class BookmarksView(PTScreen):
 
     def toggle_tag(self, digit):
         path = self.current()
-        if path:
-            self.browser.bookmark_tags.setdefault(path, set()).symmetric_difference_update({digit})
-            self.browser.save_bookmarks()
-            if digit in self.tab or 'u' in self.tab:
-                self.refresh(path)
+        if path is None:
+            return
+        first = next(p for p in self.visible if p in self.marked) if self.marked else path
+        remove = digit in self.browser.bookmark_tags.get(first, ())
+        for target in self.marked or {path}:
+            tags = self.browser.bookmark_tags.setdefault(target, set())
+            if remove:
+                tags.discard(digit)
+            else:
+                tags.add(digit)
+        self.browser.save_bookmarks()
+        if digit in self.tab or 'u' in self.tab:
+            self.refresh(path)
 
     def mark(self, key):
         if not self.visible:
