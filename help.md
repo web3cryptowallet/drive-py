@@ -206,16 +206,17 @@ path. Bookmarks, tags and cursor position persist in `.bookmarks.json`.
 | Ctrl+X | Copy the highlighted bookmark’s absolute path after applying drive mappings |
 | Ctrl+F | Open the highlighted folder or reveal the file in the desktop file manager |
 | Shift+Up / Shift+Down | Skip adjacent files and directories sharing the current parent path. Up lands on the previous folder’s last row and Down on the next folder’s first row |
-| o | Hide or show missing and offline targets |
+| o | Toggle online-only filtering. The setting survives restarts. The top row shows a green ● for online only or a green ● and red ● for all drives |
 | Shift+Left / Shift+Right | Cycle tag tabs |
 | 0 | Show all tags |
 | Tab | Reach Number and press Enter to open a visible row by number |
-| 1–9 | Toggle that tag on the current bookmark, even when other rows are marked. Each bookmark can have multiple tags |
-| `*` or v | Switch between the lowest tag digit (blank if untagged) and nine tag positions. The mode survives restarts |
-| Alt+1–9 | Select one group in compact mode or toggle individual groups in multi mode |
+| Alt+1–9 | Toggle that tag on the current bookmark, even when other rows are marked. Each bookmark can have multiple tags |
+| u | Show bookmarks with no tags, or toggle the ungrouped tab in multi mode |
+| Backtick (`` ` ``) or v | Switch between the lowest tag digit (blank if untagged) and nine tag positions. The mode survives restarts |
+| 1–9 | Select one group in compact mode or toggle individual groups in multi mode |
 | Shift+1–7 or Shift+9 | Invert marks on visible bookmarks with that tag on US keyboards |
 | Space / Insert | Toggle a mark in place or toggle and advance |
-| `+` / `-` / i | Mark all visible rows, clear marks or invert marks |
+| `+` / `-` / `*` | Mark all visible rows, clear marks or invert visible marks (i also inverts) |
 | Delete or Remove | Remove marked bookmarks, or the current bookmark if none are marked |
 | b | Remove only the current bookmark |
 | Esc | Close the view |
@@ -224,15 +225,16 @@ Both path shortcuts use the highlighted row even when other rows are marked.
 Copy works offline. The desktop file manager requires a local target. Use
 **Enter** to navigate inside drive-py.
 
-Click **1–9** to select groups or **`*`** to switch modes. In multi mode,
+Marked rows use gold text across the entire line.
+Click **1–9** or **u** to select groups or the backtick to switch modes. In multi mode,
 selecting 1 and 8 shows bookmarks with either tag, including shared matches once.
 Active groups have a black background. Multi mode remembers them when you switch
 modes, close Bookmarks or restart the app. Click **All**, press **0** or
 deselect the last group in multi mode to clear the saved selection.
 Compact mode initially shows the last selected group. Changes there leave
 the saved groups intact. Shift+Left/Right always steps to a
-single tab. If your terminal intercepts Alt, use the mouse. To invert marks
-for tag 8, select only group 8 and press **i**.
+single tab. If your terminal intercepts Alt, choose the shortcut in bookmark Help. To invert marks
+for tag 8, select only group 8 and press `*`.
 In bookmark Help, press **Enter** to expand a shortcut range and **Esc** to return to the index.
 Switching tabs or toggling offline visibility clears marks. Removal leaves files intact.
 

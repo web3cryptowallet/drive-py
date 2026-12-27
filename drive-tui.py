@@ -1222,6 +1222,7 @@ THEMES = [
 ]
 
 
+BOOKMARK_GROUPS = '123456789u'
 BOOKMARKS_PATH = Path(".bookmarks.json")
 BLACKLIST_PATH = Path(".blacklist.json")
 HISTORY_PATH = Path("history.llog")
@@ -1402,6 +1403,7 @@ class DriveBrowser:
         self.actions = []
         self.bookmark_index = 0
         self.show_bookmark_tags = True
+        self.bookmark_online_only = False
         self.bookmark_groups = ""
         self.bookmark_tags = {}
         tags = {}
@@ -1411,9 +1413,10 @@ class DriveBrowser:
                 index = saved.get('selected_index', 0)
                 self.bookmark_index = index if type(index) is int else 0
                 self.show_bookmark_tags = saved.get('show_tags') is not False
+                self.bookmark_online_only = saved.get('online_only') is True
                 groups = saved.get('selected_groups', '')
                 if isinstance(groups, str):
-                    self.bookmark_groups = ''.join(dict.fromkeys(d for d in groups if d in '123456789'))
+                    self.bookmark_groups = ''.join(dict.fromkeys(d for d in groups if d in BOOKMARK_GROUPS))
                 tags = saved.get('tags', {})
                 saved = saved.get('bookmarks', [])
             paths = [normalize_bookmark_path(path) for path in saved
@@ -4698,6 +4701,8 @@ class DriveBrowser:
                               if self.bookmark_tags.get(path)}
         if not self.show_bookmark_tags:
             state['show_tags'] = False
+        if self.bookmark_online_only:
+            state['online_only'] = True
         if self.bookmark_groups:
             state['selected_groups'] = self.bookmark_groups
         if self.bookmark_tags:
@@ -5411,7 +5416,7 @@ def main_help(display_mode):
         '[#ff8800]Ctrl+S[/#ff8800] (Files): Quick filename prefix search; type to select, Ctrl+S/Down next, Up previous, Enter open best match · Esc finish',
         '[#ff8800]F7[/#ff8800]: Drive paths and fragment statistics · Enter jumps to the selected path · F7/Esc close',
         '[#ff8800]b / j[/#ff8800]: Toggle selected file/directory bookmark / editable bookmarks (all screens)',
-        'Bookmarks · 1–9 toggle tags, * switches tag mode, Alt+1–9 selects groups, 0 shows all, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
+        'Bookmarks · 1–9 select groups, ` switches tag mode, * inverts marks, u ungrouped, Alt+1–9 toggles tags, 0 shows all, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
         '[#ff8800]Ctrl+O[/#ff8800]: Open selected file/directory with the system default app',
         '[#ff8800]f[/#ff8800] (Files or Quick View focus): Toggle real-path filtered/all duplicates; shown/total excludes selected path, all mode retains its aliases',
         'Quick View duplicates: click a row or Tab to info; Up/Down select duplicate rows, PageUp/PageDown move ten duplicates, Home/End select first/last; Shift+PageUp/PageDown move the hex/string file offset; Right/Enter or double-click jumps to the duplicate, Left returns to Files. Without duplicates, text scrolls normally.',
@@ -6174,7 +6179,6 @@ class BookmarksView(PTScreen):
         self.marked = set()
         self.show_tags = browser.show_bookmark_tags
         self.tab = browser.bookmark_groups if self.show_tags else ''
-        self.show_offline = True
         self.table = RowsControl(self.rows, changed=self.preview)
         self.horizontal = HorizontalBar(self.table)
         horizontal_keys(self, self.horizontal)
@@ -6209,22 +6213,22 @@ class BookmarksView(PTScreen):
             '/': lambda: self.begin_query(False), 'f': lambda: self.begin_query(True),
             'c-x': browser.copy_path, 'c-f': browser.open_location,
             's-up': lambda: self.jump_folder(-1), 's-down': lambda: self.jump_folder(1),
-            'o': self.toggle_offline, 'v': self.toggle_labels,
+            'o': self.toggle_offline, 'v': self.toggle_labels, '`': self.toggle_labels,
+            'u': lambda: self.set_tab('u'),
             's-left': lambda: self.cycle_tab(-1), 's-right': lambda: self.cycle_tab(1),
         }
         for key, action in actions.items():
             self.bind([key], action, eager=True, filter=has_focus(self.table))
-        for key in (' ', 'insert', 'i', '+', '-'):
+        for key in (' ', 'insert', '*', 'i', '+', '-'):
             self.bind([key], lambda key=key: self.mark(key), eager=True, filter=has_focus(self.table))
-        # Standard terminals report Shift+8 and the tag mode key as the same '*'.
+        # Standard terminals report Shift+8 and the invert key as the same '*'.
         for digit, symbol in zip('12345679', '!@#$%^&('):
             self.bind([symbol], lambda d=digit: self.select_tag(d), eager=True, filter=has_focus(self.table))
-        self.bind(['*'], self.toggle_labels, eager=True, filter=has_focus(self.table))
         self.bind(['0'], lambda: self.set_tab(''), eager=True, filter=has_focus(self.table))
         for digit in '123456789':
             self.keys.add('escape', digit, eager=True, filter=has_focus(self.table))(
-                lambda event, d=digit: self.set_tab(d))
-            self.bind([digit], lambda d=digit: self.toggle_tag(d), eager=True, filter=has_focus(self.table))
+                lambda event, d=digit: self.toggle_tag(d))
+            self.bind([digit], lambda d=digit: self.set_tab(d), eager=True, filter=has_focus(self.table))
         self.container = HSplit([
             Window(FormattedTextControl(self.tabs), height=1, style='class:header'),
             VSplit([
@@ -6254,7 +6258,7 @@ class BookmarksView(PTScreen):
                 self.query,
             ], height=1), filter=editing),
             ConditionalContainer(Window(FormattedTextControl(
-                'F1/h Help · / Search · f Filter · 1–9 Tag · * Mode · Alt+1–9 Groups · 0 All · o Offline · ^X Copy · ^F Folder'),
+                'F1/h Help · / Search · f Filter · 1–9 Groups · ` Mode · * Invert · u Ungrouped · Alt+1–9 Tag · 0 All · o Online only · ^X Copy · ^F Folder'),
                 height=1), filter=~editing),
         ], key_bindings=self.keys)
         self.refresh(browser.bookmarks[browser.bookmark_index] if browser.bookmarks else None)
@@ -6288,14 +6292,14 @@ class BookmarksView(PTScreen):
                 ('Ctrl+X', 'Copy the current bookmark’s absolute path'),
                 ('Ctrl+F', 'Open the folder or reveal the file in the desktop file manager'),
                 ('e', 'Edit path and save with Enter'), ('p', 'Play or stop preview'),
-                ('o', 'Show or hide offline targets'), ('x', 'Toggle path prefixes')],
-            'Tags': [('0', 'All bookmarks'), ('1–9', 'Toggle tag on current bookmark'),
+                ('o', 'Remember online-only filtering. Green shows online targets, green and red show all drives.'), ('x', 'Toggle path prefixes')],
+            'Tags': [('0', 'All bookmarks'), ('u', 'Ungrouped bookmarks without any tags'), ('Alt+1–9', 'Toggle tag on current bookmark'),
                      ('Shift+Left Shift+Right', 'Cycle tabs or click a tab to open it directly.'),
-                     ('Alt+1–9', 'Select a group or toggle groups in multi mode. Show matches from any active group.'),
-                     ('Shift+1–7,9', 'Invert marks for this tag. For 8, select only group 8 and press i.'),
-                     ('* v', 'Switch between first tag and multiple tags. Multi mode remembers groups across restarts.')],
+                     ('1–9', 'Select a group or toggle groups in multi mode. Show matches from any active group.'),
+                     ('Shift+1–7,9', 'Invert marks for this tag. For 8, select only group 8 and press *.'),
+                     ('` v', 'Switch between first tag and multiple tags. Multi mode remembers groups across restarts.')],
             'Selection': [('Space', 'Toggle mark'), ('Insert', 'Toggle mark and advance'),
-                          ('+', 'Mark all visible'), ('-', 'Clear marks'), ('i', 'Invert visible marks'),
+                          ('+', 'Mark all visible'), ('-', 'Clear marks'), ('* i', 'Invert visible marks. Marked rows appear in gold.'),
                           ('Delete', 'Remove marked bookmarks or current row. Filters clear marks.'),
                           ('b', 'Remove only current bookmark'), ('Esc', 'Close bookmarks')],
         }
@@ -6322,7 +6326,7 @@ class BookmarksView(PTScreen):
         def click(event, tag):
             if event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
                 self.browser.app.layout.focus(self.table)
-                if tag == '*':
+                if tag == '`':
                     self.toggle_labels()
                 else:
                     self.set_tab(tag)
@@ -6330,12 +6334,16 @@ class BookmarksView(PTScreen):
         active = set(self.tab) or {''}
         active_style = 'bg:#000000 fg:#ffffff bold'
         tabs = [(active_style if tag in active else '', f' {tag or "All"} ',
-                 lambda event, tag=tag: click(event, tag)) for tag in ['', *'123456789']]
-        status = f'  {len(self.visible)} shown · {len(self.marked)} marked · {"all drives" if self.show_offline else "online only"}'
+                 lambda event, tag=tag: click(event, tag)) for tag in ['', *BOOKMARK_GROUPS]]
+        status = f'  {len(self.visible)} shown · {len(self.marked)} marked · '
         if self.path_filter:
             status = f'  Filter: {safe_text(self.path_filter)}' + status
-        tabs.append((active_style if self.show_tags else '', ' * ', lambda event: click(event, '*')))
-        return tabs + [('', status)]
+        tabs.append((active_style if self.show_tags else '', ' ` ', lambda event: click(event, '`')))
+        tabs.extend([('', status), ('class:green', '●')])
+        if not self.browser.bookmark_online_only:
+            tabs.append(('class:red', '●'))
+        tabs.append(('', ' online only' if self.browser.bookmark_online_only else ' all drives'))
+        return tabs
 
     def open_match(self):
         if self.visible and not self.no_match:
@@ -6397,7 +6405,8 @@ class BookmarksView(PTScreen):
             self.refresh(self.current())
 
     def toggle_offline(self):
-        self.show_offline = not self.show_offline
+        self.browser.bookmark_online_only = not self.browser.bookmark_online_only
+        self.browser.save_bookmarks()
         self.marked.clear()
         self.refresh(self.current())
 
@@ -6417,7 +6426,7 @@ class BookmarksView(PTScreen):
         self.refresh(self.current())
 
     def cycle_tab(self, step):
-        tabs = ['', *'123456789']
+        tabs = ['', *BOOKMARK_GROUPS]
         self.set_tab(tabs[(tabs.index(self.tab[-1:]) + step) % len(tabs)], cycle=True)
 
     def select_tag(self, digit):
@@ -6429,7 +6438,7 @@ class BookmarksView(PTScreen):
         if path:
             self.browser.bookmark_tags.setdefault(path, set()).symmetric_difference_update({digit})
             self.browser.save_bookmarks()
-            if digit in self.tab:
+            if digit in self.tab or 'u' in self.tab:
                 self.refresh(path)
 
     def mark(self, key):
@@ -6439,7 +6448,7 @@ class BookmarksView(PTScreen):
             self.marked.update(self.visible)
         elif key == '-':
             self.marked.clear()
-        elif key == 'i':
+        elif key in ('*', 'i'):
             self.marked.symmetric_difference_update(self.visible)
         else:
             self.marked.symmetric_difference_update({self.current()})
@@ -6463,23 +6472,29 @@ class BookmarksView(PTScreen):
         width = len(str(len(self.visible)))
         for i, path in enumerate(self.visible, 1):
             online = os.path.exists(get_real_path(path))
-            row = [('class:bookmark bold', '*' if path in self.marked else ' '),
+            row = [('', ' '),
                    ('', f'{i:{width}}. '), ('class:green' if online else 'class:red', '●')]
             tags = self.browser.bookmark_tags.get(path, '')
             label = (''.join(d if d in tags else ' ' for d in '123456789')
                      if self.show_tags else min(tags, default=' '))
             row.append(('class:bookmark bold', ' ' + label))
             row.append(('class:literal', ' ' + safe_text(self.browser.display_path(path))))
+            if path in self.marked:
+                row = [(style + ' fg:#ffd700', text) for style, text in row]
             result.append(row)
         return result
 
     def refresh(self, preferred=None):
         groups = set(self.tab)
+        def matches_group(path):
+            tags = self.browser.bookmark_tags.get(path)
+            return not groups or ('u' in groups if not tags else not groups.isdisjoint(tags))
+
         needle = self.path_filter.casefold()
         self.visible = [p for p in self.browser.bookmarks
-                        if (not self.tab or not groups.isdisjoint(self.browser.bookmark_tags.get(p, ())))
+                        if matches_group(p)
                         and (not needle or self.matches(p, needle))
-                        and (self.show_offline or os.path.exists(get_real_path(p)))]
+                        and (not self.browser.bookmark_online_only or os.path.exists(get_real_path(p)))]
         self.marked.intersection_update(self.visible)
         self.table.index = (self.visible.index(preferred) if preferred in self.visible else
                             max(0, min(self.table.index, len(self.visible) - 1)))
@@ -6560,8 +6575,9 @@ class BookmarksView(PTScreen):
                 self.marked.add(path)
         else:
             self.browser.bookmarks.append(path)
-            if self.tab:
-                self.browser.bookmark_tags[path] = set(self.tab)
+            tags = set(self.tab) - {'u'}
+            if tags:
+                self.browser.bookmark_tags[path] = tags
         self.browser.save_bookmarks()
         self.refresh(path)
         self.browser.app.layout.focus(self.table)
