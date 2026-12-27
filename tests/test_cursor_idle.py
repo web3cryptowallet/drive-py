@@ -19,6 +19,7 @@ spec.loader.exec_module(tui)
 class CursorIdleTests(unittest.IsolatedAsyncioTestCase):
     async def test_repeated_moves_defer_and_coalesce_work_for_latest_row(self):
         browser = object.__new__(tui.DriveBrowser)
+        browser.vfs = VirtualFS({"files": {}})
         controls = NS(interaction_until=0.)
         browser.scanners = [NS(controls=controls)]
         browser.rows = [dict(name='one'), dict(name='two'), dict(name='three')]

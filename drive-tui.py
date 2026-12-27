@@ -6172,6 +6172,9 @@ class ScanStatisticsView(PTScreen):
 
 
 class BookmarksView(PTScreen):
+    PREVIEW_IDLE = .2
+    PREVIEW_THRESHOLD = 3
+
     # INITIALIZE BOOKMARKS VIEW [
     def __init__(self, browser):
         super().__init__(browser)
@@ -6179,7 +6182,14 @@ class BookmarksView(PTScreen):
         self.marked = set()
         self.show_tags = browser.show_bookmark_tags
         self.tab = browser.bookmark_groups if self.show_tags else ''
-        self.table = RowsControl(self.rows, changed=self.preview)
+        self.preview_task = None
+        self.preview_deadline = 0.
+        self.preview_moves = 0
+        self.cursor_path = None
+        self.rows_frame = None
+        self.online_status = {}
+        self.table = RowsControl(self.render_rows, changed=self.cursor_changed,
+                                 row_count=lambda: len(self.visible), cache=True)
         self.horizontal = HorizontalBar(self.table)
         horizontal_keys(self, self.horizontal)
         self.table.index = browser.bookmark_index
@@ -6265,10 +6275,12 @@ class BookmarksView(PTScreen):
     # INITIALIZE BOOKMARKS VIEW ]
     # START BOOKMARKS VIEW [
     def start(self):
-        self.refresh()
+        self.browser.app.key_processor.after_key_press += self.note_input
     # START BOOKMARKS VIEW ]
     # CLOSE BOOKMARKS VIEW [
     def close(self):
+        self.browser.app.key_processor.after_key_press -= self.note_input
+        self.cancel_preview()
         jumping = self.browser.pending_bookmark is not None
         self.browser.stop_video()
         self.browser.video_epoch += 1
@@ -6283,7 +6295,7 @@ class BookmarksView(PTScreen):
     def help_entries(self):
         groups = {
             'Browse': [
-                ('Up Down', 'Preview adjacent row'), ('Shift+Up Shift+Down', 'Skip siblings with the same parent. Up lands on the previous folder’s last row, Down on the next folder’s first.'),
+                ('Up Down', 'Preview the first two moves immediately. From the third rapid move, wait for 0.2 seconds without input.'), ('Shift+Up Shift+Down', 'Skip siblings with the same parent. Up lands on the previous folder’s last row, Down on the next folder’s first.'),
                 ('PageUp PageDown', 'Move ten rows'), ('Home End', 'First or last row'),
                 ('Left Right', 'Pan paths'), ('Enter', 'Open bookmark'),
                 ('Tab Shift+Tab', 'Focus fields and buttons. Type a visible number then Enter to open.'),
@@ -6475,11 +6487,21 @@ class BookmarksView(PTScreen):
                 return
             index += step
 
+    def render_rows(self):
+        # The list and horizontal scrollbar share the same status checks per frame.
+        frame = self.browser.app.render_counter
+        if self.rows_frame != frame:
+            self.frame_rows = self.rows()
+            self.rows_frame = frame
+        return self.frame_rows
+
     def rows(self):
         result = []
         width = len(str(len(self.visible)))
         for i, path in enumerate(self.visible, 1):
-            online = os.path.exists(get_real_path(path))
+            if self.preview_task is None or path not in self.online_status:
+                self.online_status[path] = os.path.exists(get_real_path(path))
+            online = self.online_status[path]
             row = [('', ' '),
                    ('', f'{i:{width}}. '), ('class:green' if online else 'class:red', '●')]
             tags = self.browser.bookmark_tags.get(path, '')
@@ -6493,7 +6515,10 @@ class BookmarksView(PTScreen):
         return result
 
     def refresh(self, preferred=None):
+        self.online_status.clear()
+        self.bookmark_indices = {path: i for i, path in enumerate(self.browser.bookmarks)}
         groups = set(self.tab)
+
         def matches_group(path):
             tags = self.browser.bookmark_tags.get(path)
             return not groups or ('u' in groups if not tags else not groups.isdisjoint(tags))
@@ -6508,37 +6533,88 @@ class BookmarksView(PTScreen):
                             max(0, min(self.table.index, len(self.visible) - 1)))
         self.list.text = '\n'.join(f'{i}. {safe_text(self.browser.display_path(path))}' for i, path in enumerate(self.visible, 1)) or 'No bookmarks.'
         self.number.text = ''
-        self.preview()
+        self.preview(defer=self.preview_task is not None)
 
-    def preview(self):
-        if self.visible:
-            index = self.browser.bookmarks.index(self.current())
-            if self.browser.bookmark_index != index:
-                self.browser.bookmark_index = index
+    def cursor_changed(self):
+        if self.current() == self.cursor_path:
+            return
+        now = time.monotonic()
+        if now >= self.preview_deadline:
+            self.preview_moves = 0
+        self.preview_moves += 1
+        defer = self.preview_task is not None or self.preview_moves >= self.PREVIEW_THRESHOLD
+        self.preview_deadline = now + self.PREVIEW_IDLE
+        self.preview(defer=defer and self.browser.app.is_running)
+
+    def note_input(self, processor):
+        if self.preview_task is not None:
+            self.preview_deadline = time.monotonic() + self.PREVIEW_IDLE
+
+    def cancel_preview(self):
+        if self.preview_task is not None:
+            self.preview_task.cancel()
+            self.preview_task = None
+            self.browser.save_bookmarks()
+
+    async def preview_when_idle(self):
+        try:
+            while True:
+                remaining = self.preview_deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                elif self.browser.screen_stack and self.browser.screen_stack[-1][0] is self:
+                    break
+                else:
+                    # A popup may be using the shared Info pane.
+                    await asyncio.sleep(self.PREVIEW_IDLE)
+            self.load_preview(self.current())
+            self.invalidate()
+        finally:
+            if self.preview_task is asyncio.current_task():
+                self.preview_task = None
                 self.browser.save_bookmarks()
-        else:
-            self.browser.stop_video()
-            self.browser.video_epoch += 1
-            self.browser.video_path = None
-            self.browser.native_preview = None
-            self.browser.image_preview_node = None
+
+    def clear_media(self):
+        self.browser.stop_video()
+        self.browser.video_epoch += 1
+        self.browser.video_path = None
+        self.browser.native_preview = None
+        self.browser.image_preview_node = None
+        self.browser.file_preview_node = None
+        self.browser.file_preview_range = None
+
+    def preview(self, *, defer=False):
+        path = self.cursor_path = self.current()
+        if not defer or path is None:
+            self.cancel_preview()
+        if path is None:
+            self.clear_media()
             self.path.text = ''
             self.browser.preview_bookmark_path = None
             self.details.text = ('No matching bookmarks. 0 shows all tags. o toggles offline targets.'
                                  if self.browser.bookmarks else 'No bookmarks. Select a file and press b.')
             return
-        path = self.current()
         self.path.text = self.browser.display_path(path)
         self.number.text = ''
+        index = self.bookmark_indices[path]
+        changed = self.browser.bookmark_index != index
+        self.browser.bookmark_index = index
+        if defer:
+            self.preview_deadline = time.monotonic() + self.PREVIEW_IDLE
+            if self.preview_task is None:
+                self.clear_media()
+                self.preview_task = self.browser.app.create_background_task(self.preview_when_idle())
+            return
+        if changed:
+            self.browser.save_bookmarks()
+        self.load_preview(path)
+
+    def load_preview(self, path):
         self.browser.preview_bookmark_path = normalize_bookmark_path(path)
         self.browser.preview_status_color = 'red'
         node = self.browser.vfs.get_from_path(path)
         if node is None:
-            self.browser.stop_video()
-            self.browser.video_epoch += 1
-            self.browser.video_path = None
-            self.browser.native_preview = None
-            self.browser.image_preview_node = None
+            self.clear_media()
             self.details.text = safe_text(self.browser.display_path(path)) + '\nUnavailable in VFS. Edit the path or remove this bookmark.'
             return
         self.browser.show_info(preview_node=node)
@@ -8301,8 +8377,9 @@ class HelpView(PTScreen):
 class RowsControl(UIControl):
     """Virtual table with colored fragments and persistent horizontal pan."""
     # INITIALIZE ROWS CONTROL [
-    def __init__(self, rows, changed=None, selected=None, resized=None, cache=False):
+    def __init__(self, rows, changed=None, selected=None, resized=None, cache=False, row_count=None):
         self.get_rows = rows
+        self.row_count = row_count or (lambda: len(self.get_rows()))
         self.cache = cache
         self._width_rows = None
         self._row_width = 0
@@ -8359,8 +8436,7 @@ class RowsControl(UIControl):
         return max(0, self._row_width + 1 - self.width)
 
     def move(self, delta):
-        rows = self.get_rows()
-        self.index = max(0, min(max(0, len(rows) - 1), self.index + delta))
+        self.index = max(0, min(self.row_count() - 1, self.index + delta))
         self.changed()
     # MOVE ROWS CONTROL ]
     # MOUSE HANDLER FOR ROWS CONTROL [
@@ -8371,7 +8447,7 @@ class RowsControl(UIControl):
             self.move(-3)
         elif event.event_type == MouseEventType.MOUSE_UP:
             get_app().layout.focus(self)
-            self.index = max(0, min(max(0, len(self.get_rows()) - 1), event.position.y))
+            self.index = max(0, min(self.row_count() - 1, event.position.y))
             self.changed()
             if self.on_selected:
                 self.on_selected()
@@ -8418,8 +8494,8 @@ def table_bindings(screen, control):
     focused = has_focus(control)
     for key, delta in [('up', -1), ('down', 1), ('pageup', -10), ('pagedown', 10)]:
         screen.bind([key], lambda delta=delta: control.move(delta), filter=focused)
-    screen.bind(['home'], lambda: control.move(-len(control.get_rows())), filter=focused)
-    screen.bind(['end'], lambda: control.move(len(control.get_rows())), filter=focused)
+    screen.bind(['home'], lambda: control.move(-control.row_count()), filter=focused)
+    screen.bind(['end'], lambda: control.move(control.row_count()), filter=focused)
     screen.bind(['left'], lambda: setattr(control, 'pan', max(0, control.pan - 4)), filter=focused)
     screen.bind(['right'], lambda: setattr(control, 'pan', min(control.maximum_pan(), control.pan + 4)), filter=focused)
 # TABLE BINDINGS FOR THE DRIVE-TUI WORKFLOW ]

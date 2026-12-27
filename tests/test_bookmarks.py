@@ -69,6 +69,42 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 browser.app.exit()
                 await task
 
+    async def test_repeat_motion_previews_only_after_last_key(self):
+        paths = [f'/one/{n}.txt' for n in range(5)]
+        fs = VirtualFS({'files': {p[1:]: {'same:3'} for p in paths}})
+        with create_pipe_input() as pipe, patch.object(fs, 'start_in_current_directory'):
+            browser = tui.DriveBrowser(fs, input=pipe, output=DummyOutput())
+            browser.bookmarks = paths
+            menu = tui.BookmarksView(browser)
+            browser.push(menu)
+            task = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+            try:
+                await asyncio.sleep(.08)
+                with patch.object(menu, 'load_preview', wraps=menu.load_preview) as load:
+                    pipe.send_text('\x1b[B' * 4)
+                    await asyncio.sleep(.1)
+                    self.assertEqual(menu.current(), paths[4])
+                    self.assertEqual(menu.path.text, browser.display_path(paths[4]))
+                    self.assertEqual([c.args[0] for c in load.call_args_list], paths[1:3])
+                    pipe.send_text(' ')
+                    await asyncio.sleep(.14)
+                    self.assertEqual(menu.marked, {paths[4]})
+                    self.assertEqual(load.call_count, 2)
+                    await asyncio.sleep(.14)
+                    self.assertEqual([c.args[0] for c in load.call_args_list], [paths[1], paths[2], paths[4]])
+                    self.assertEqual(json.loads(self.bookmark_file.read_text())['selected_index'], 4)
+                    pipe.send_text('\x1b[A' * 3)
+                    await asyncio.sleep(.08)
+                    self.assertEqual(load.call_args.args[0], paths[2])
+                    self.assertEqual(menu.current(), paths[1])
+                    menu.close()
+                    await asyncio.sleep(.25)
+                    self.assertEqual(load.call_count, 5)
+                    self.assertEqual(json.loads(self.bookmark_file.read_text())['selected_index'], 1)
+            finally:
+                browser.app.exit()
+                await task
+
     async def test_remember_multi_groups_and_filtered_cursor(self):
         paths = ['/other', '/nine', '/gap', '/one', '/both']
         self.bookmark_file.write_text(json.dumps({

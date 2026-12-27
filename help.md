@@ -194,8 +194,11 @@ text cursor within the logical line. See [filename navigation](FEATURE-filename-
 Press **j** for Bookmarks: the list and shared quick-view preview each use half
 the width. Each path has a **green ●** when its mapped local target exists or a
 **red ●** when offline/missing; configured aliases are resolved before checking.
-Arrows or clicks select and preview; **Enter** opens the target. **e** edits its
-path. Bookmarks, tags and cursor position persist in `.bookmarks.json`.
+Arrows and clicks move the cursor immediately. The first two moves preview
+right away. From the third rapid move, the preview waits until you stop
+pressing keys for 0.2 seconds, then loads only the final row.
+**Enter** opens the highlighted target immediately. **e** edits its path.
+Bookmarks, tags and cursor position persist in `.bookmarks.json`.
 
 | List key | Action |
 | --- | --- |
