@@ -2,6 +2,17 @@
 
 ## Main TUI (prompt_toolkit)
 
+### Optional Python plugins
+
+In the SETTINGS JSON block of `config.sh`, set
+`"plugin_dirs": ["examples/plugins", "~/.config/drive-py/plugins"]` and restart.
+Use only existing directories you trust. Plugins run with your account permissions.
+The default `[]` disables loading. Try the [notes plugin](examples/plugins/notes.py)
+with the [sample checklist](examples/tasks.note).
+
+If installed, add `"../drive-py-fs"` for disk readers and image and FFmpeg
+extension labels. Plugin list sorting leaves Files and plugin priority unchanged.
+
 Press **F9** or **Shift+P** for a full-screen plugin list on the left and Info on the right.
 Use ↑/↓, Home/End or Page Up/Down to select. Press **Tab** to switch panes and
 **h** or **F1** for plugin help. Close with **Esc**, **Enter**, **F9** or **Shift+P**.
@@ -34,7 +45,10 @@ handlers, partition table and available format versions
 in Quickview. For supported encrypted volumes, enter the masked password in
 Quickview and press **Enter**, or press **Esc** to cancel. A disconnected image row marked with a red circle opens previously scanned catalog entries.
 Supported suffixes are `.dd`, `.img`, `.dmg`, `.vdi` and `.vmdk`.
-UDIF DMGs require `qemu-img` and temporary space.
+Dissect detects each filesystem and selects its plugin. Guest files are read-only.
+UDIF DMGs require `qemu-img` with DMG support and space for a decoded copy.
+Starting without a path restores the last image folder and selected row,
+using the saved catalog if the image is disconnected.
 Image and FFmpeg plugins preserve built-in preview controls.
 HFS+ and the external image window have no implementation yet.
 
@@ -175,11 +189,46 @@ That space keeps the selected row's background. Main status/bookmark markers and
 Size/Files/Dups columns stay fixed. In read-only Info/help, these shortcuts move the
 text cursor within the logical line. See [filename navigation](FEATURE-filename-pan.md).
 
+### Bookmark keys
+
 Press **j** for Bookmarks: the list and shared quick-view preview each use half
 the width. Each path has a **green ●** when its mapped local target exists or a
 **red ●** when offline/missing; configured aliases are resolved before checking.
 Arrows or clicks select and preview; **Enter** opens the target. **e** edits its
-path; **Delete** removes it. Bookmarks and selection persist in `.bookmarks.json`.
+path. Bookmarks, tags and cursor position persist in `.bookmarks.json`.
+
+| List key | Action |
+| --- | --- |
+| F1 or h | Open searchable bookmark help |
+| `/` | Search visible paths as you type. Up and Down wrap through matches. Enter opens the match. Esc keeps the selected row |
+| f | Filter paths as you type. Enter opens the highlighted row. Tab keeps the filter, f edits it, Esc clears it. Changing the filter clears marks |
+| Ctrl+U | Clear the search or filter text while typing |
+| Ctrl+X | Copy the highlighted bookmark’s absolute path after applying drive mappings |
+| Ctrl+F | Open the highlighted folder or reveal the file in the desktop file manager |
+| Shift+Up / Shift+Down | Skip adjacent files and directories sharing the current parent path. Up lands on the previous folder’s last row and Down on the next folder’s first row |
+| o | Hide or show missing and offline targets |
+| Shift+Left / Shift+Right | Cycle tag tabs |
+| 0 | Show all tags |
+| Tab | Reach Number and press Enter to open a visible row by number |
+| 1–9 | Toggle that tag on the current bookmark, even when other rows are marked. Each bookmark can have multiple tags |
+| v | Hide or show nine fixed tag positions. This setting survives restarts |
+| Shift+1–7 or Shift+9 | Invert marks on visible bookmarks with that tag on US keyboards |
+| Space / Insert | Toggle a mark in place or toggle and advance |
+| `+` / `-` / `*` | Mark all visible rows, clear marks or invert marks |
+| Delete or Remove | Remove marked bookmarks, or the current bookmark if none are marked |
+| b | Remove only the current bookmark |
+| Esc | Close the view |
+
+Both path shortcuts use the highlighted row even when other rows are marked.
+Copy works offline. The desktop file manager requires a local target. Use
+**Enter** to navigate inside drive-py.
+
+Click **All** or **1–9** in the top row to select a tab directly. The count
+shows how many bookmarks match. On US keyboards **Shift+8** sends `*`,
+which inverts all visible marks. To mark tag 8, open tab 8 and press `*`.
+In bookmark Help, press **Enter** to expand a shortcut range and **Esc** to return to the index.
+Switching tabs or toggling offline visibility clears marks. Removal leaves files intact.
+
 See [bookmark controls and previews](FEATURE-bookmarks.md).
 
 In file lists, **x** off shows filenames and relative expanded subdirectory paths;
@@ -262,6 +311,10 @@ changed database gets a `.source-paths-backup.sqlite` snapshot; earlier
 [path storage and VFS decoding](FEATURE-path-prefixes.md).
 
 ## Path navigation and history
+
+Folder navigation batches catalog lookups and duplicate counts, reusing metadata
+from the directory listing. Empty-folder checks update in the background during
+interactive navigation. See [navigation performance](FEATURE-realtime-drive-scanner.md).
 
 Press **~** on the main screen to open your home directory. Press **/** to open
 the path window with `/` already entered and its children listed immediately.
@@ -558,6 +611,7 @@ Both **Delete N files** and **Delete all duplicates** start checked, with
 **Add to queue** focused. Adjust options, then choose **Add to queue**. Escape stops further additions; the completion count
 excludes entries already queued. Completed additions remain for Actions/Apply.
 See [bulk queue details](FEATURE-queued-delete.md).
+SQLite cleanup skips unrelated saved scan payloads.
 See [database trash](FEATURE-database-trash.md) for storage and validation details.
 
 Player **🔊 / 🔇** toggles sound without stopping playback. It also works before
@@ -852,6 +906,38 @@ from either Files or Info focus. Help omits ordinary arrow/PageUp/PageDown/
 Home/End shortcut entries while retaining their working navigation bindings.
 Shift filename-scrolling shortcuts remain listed.
 
+## SQLite configuration and automatic drive fragments
+
+The launcher uses uv to install dependencies and starts with a SQLite catalog.
+Set `"db_dir": ""` and `"db_filename": "drivevfs"` in the `SETTINGS JSON`
+section of `config.sh` to choose the SQLite directory and filename. Relative
+directories use the launch working directory; empty means that directory.
+`~` and symlink directories are supported. Changing the setting does not move existing data. See
+[database path configuration](FEATURE-database-path.md).
+
+Set `"db_fragments_auto": true` to build fragment routes from Linux mounted drives and enabled configured aliases,
+including offline drives. CLI previews and F7 share the saved map. F7 refreshes
+mount discovery when opened; top drive mappings show mount/path availability,
+while fragment prefixes show path presence and database filenames show SQLite-file
+presence independently.
+The virtual `/` listing also shows enabled configured aliases before scanning or
+visiting them. Renaming an alias does not rename saved catalog records; old
+catalog roots remain visible.
+
+Preview with `./run.sh --map-fragments`; add `--fragment-stats` for a slower
+read-only count of files and bytes that need to move (`files_to_move`,
+`bytes_to_move`), alongside total files/bytes per planned fragment. Activate new routes with
+`./run.sh -refragment`. Explicit fragment entries override generated routes.
+Map discovery remembers proposals in an existing coordinator without creating or
+activating fragment files. Inventory metadata writes require a writable catalog;
+missing coordinator files are not created by CLI preview.
+
+`./run-fragment-stats.sh` runs this report. Every 3 seconds of counting,
+progress writes `<path> <files scanned> <size scanned>` to stderr, with cumulative
+counts and readable size units. An initial `/ 0 0 bytes` line prints immediately
+before opening the catalog. Final JSON stays on stdout.
+See [automatic drive fragments](FEATURE-auto-drive-fragments.md).
+
 ## Drive paths and fragment statistics
 
 In `MAP DRIVES`, unquoted `#` starts a comment; commented mappings are skipped.
@@ -915,6 +1001,8 @@ scan statistics.
 
 ## Function keys
 
+See [function keys](FEATURE-function-keys.md).
+
 **F1** opens context Help (press again to close); **F10** quits through the usual
 save/cleanup path, including while typing in a search field. Existing h/q/Ctrl+C
 shortcuts remain. The bottom row lists assigned keys: Help (F1), View (F3), Status (F4), Refresh (F5),
@@ -957,11 +1045,26 @@ PageUp/PageDown, End or its scrollbar to reach further entries.
 
 ## AI documentation rule
 
-Never add new feature details after
-`*AI-Independet code. Created through human work*` in README.md. Keep that
-attribution as the final nonempty line. Add feature details to the appropriate
-existing README section above it, or to help.md and the relevant FEATURE-*.md.
-Verify the boundary after every README edit.
+Keep README.md concise. Let the screenshots follow the project overview
+directly. Keep the TUI launch command, usage examples and Help link together.
+Put shortcuts, feature walkthroughs, plugin setup and configuration details
+in the relevant sections of help.md. Merge with existing guidance to avoid
+duplicates. Record implementation and validation in FEATURE-*.md.
+A feature change alone does not require a README edit. Update the README
+when its overview, prerequisites or quick-start instructions change, or
+when the user explicitly requests it.
+
+Keep these exact final three lines in README.md, including the blank line.
+
+```markdown
+- [bitchatX21](https://github.com/goldenwebb/bitchatX21) a better version of Bitchat for iOS
+
+*AI-Independet code. Created through human work*
+```
+
+Keep the recommended projects together. Never insert notes, controls, credits
+or other text between the final project and the attribution or after it.
+Verify the exact ending after every README edit.
 
 Filename search (Ctrl+S) replaces the Files panel's bottom horizontal scrollbar
 with one line. Enter refreshes the listing and selects the first best filename
@@ -1048,9 +1151,19 @@ Hex ASCII now has no inserted | separators: spaces separate it from padded hex.
 Literal | bytes in the source still display normally. Width fitting uses the
 space-only layout, including after resizing the pane.
 
-Path history: `[` back, `]` forward; click `< >` at the right of the path label in the file table’s top border. Long paths retain their ending with `...`. Missing directories are
+### Path history
+
+`[` back, `]` forward; click `< >` at the right of the path label in the file table’s top border. Long paths retain their ending with `...`. Missing directories are
 skipped with one notification showing the first and last unavailable paths.
 History can reopen a disk image and return to a guest folder. For a
 disconnected image it uses the saved catalog when available.
 The leftmost `<` in the Files top border goes to the parent directory. The path
 label has a white background; the right-hand `< >` navigate path history.
+
+See [path history details](FEATURE-path-history.md).
+
+### Copy the project directory
+
+Run `./copy-dir.sh SOURCE DESTINATION` to copy the project with rsync.
+The script respects `.gitignore` exclusions but includes `FEATURE*` documentation
+unless its parent directory is excluded. See the [copy utility](FEATURE-copy-directory.md).

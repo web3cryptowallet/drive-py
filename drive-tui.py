@@ -300,7 +300,7 @@ from vfs.history_index import HistoryIndex, HistoryRows
 from collections import deque
 from bisect import bisect_left
 from vfs.plugins import Plugins, TreeDocument
-from vfs.help_index import help_entries, shortcut_key, HelpIndexControl, HelpSearchLexer, highlighted
+from vfs.help_index import HelpEntry, help_entries, shortcut_key, HelpIndexControl, HelpSearchLexer, highlighted
 from vfs.db_trash import DBTrash
 import sqlite3
 # IMPORT DRIVE-TUI DEPENDENCIES ]
@@ -1393,16 +1393,28 @@ class DriveBrowser:
         self.screen_stack = []
         self.actions = []
         self.bookmark_index = 0
+        self.show_bookmark_tags = True
+        self.bookmark_tags = {}
+        tags = {}
         try:
             saved = json.loads(BOOKMARKS_PATH.read_text(encoding='utf-8'))
             if isinstance(saved, dict):
                 index = saved.get('selected_index', 0)
                 self.bookmark_index = index if type(index) is int else 0
+                self.show_bookmark_tags = saved.get('show_tags') is not False
+                tags = saved.get('tags', {})
                 saved = saved.get('bookmarks', [])
             paths = [normalize_bookmark_path(path) for path in saved
                      if isinstance(path, str) and path.startswith('/')] if isinstance(saved, list) else []
             selected_path = paths[max(0, min(self.bookmark_index, len(paths) - 1))] if paths else None
             self.bookmarks = list(dict.fromkeys(paths))
+            if isinstance(tags, dict):
+                for tag_path, digits in tags.items():
+                    if tag_path.startswith('/') and isinstance(digits, str):
+                        tag_path = normalize_bookmark_path(tag_path)
+                        valid = set(digits).intersection('123456789')
+                        if valid and tag_path in self.bookmarks:
+                            self.bookmark_tags.setdefault(tag_path, set()).update(valid)
             self.bookmark_index = self.bookmarks.index(selected_path) if selected_path is not None else 0
         except (OSError, ValueError):
             self.bookmarks = []
@@ -1574,7 +1586,7 @@ class DriveBrowser:
             bindings.add(key, eager=True, filter=Condition(self.can_pan_filename))(lambda event, action=action: self.pan_filename(action))
 
         bindings.add('x', eager=True, filter=Condition(lambda: not self.screen_stack) & ~password_focused)(lambda event: self.toggle_path_prefixes())
-        command_closed = Condition(lambda: not self.screen_stack or (not isinstance(self.screen_stack[-1][0], (PathCommandView, ConversionView, FilenameSearchView, NewFileView, TreeEditorView)) and not self.help_search_focused()))
+        command_closed = Condition(lambda: not self.screen_stack or (not isinstance(self.screen_stack[-1][0], (PathCommandView, ConversionView, FilenameSearchView, NewFileView, TreeEditorView)) and not self.help_search_focused() and not self.bookmark_query_focused()))
         bindings.add('b', eager=True, filter=command_closed & ~password_focused)(lambda event: self.toggle_bookmark())
         bindings.add('j', eager=True, filter=command_closed & ~password_focused)(lambda event: self.push(BookmarksView(self)))
         bindings.add('q', eager=True, filter=command_closed & ~password_focused)(lambda event: self.request_quit())
@@ -1585,7 +1597,7 @@ class DriveBrowser:
         bindings.add('c-k', eager=True)(lambda event: self.stop_scanner())
         bindings.add('f6', eager=True)(lambda event: self.show_scan_statistics())
         bindings.add('f4', eager=True)(lambda event: self.show_status())
-        bindings.add('p', filter=Condition(lambda: (not self.screen_stack or
+        bindings.add('p', filter=Condition(lambda: not self.bookmark_query_focused() and (not self.screen_stack or
             isinstance(self.screen_stack[-1][0], BookmarksView)) and bool(self.video_path) and
             not (self.screen_stack and (self.app.layout.has_focus(self.screen_stack[-1][0].path) or
                                        self.app.layout.has_focus(self.screen_stack[-1][0].number)))))(lambda event: self.toggle_playback())
@@ -2104,7 +2116,7 @@ class DriveBrowser:
         playing = self.video_player is not None
         view = self.screen_stack[-1][0] if self.screen_stack else None
         if isinstance(view, BookmarksView):
-            nodes = [(index, self.vfs.get_from_path(path)) for index, path in enumerate(self.bookmarks)]
+            nodes = [(index, self.vfs.get_from_path(path)) for index, path in enumerate(view.visible)]
             current = view.table.index
         else:
             nodes = [(index, row['node']) for index, row in enumerate(self.rows)]
@@ -2964,6 +2976,10 @@ class DriveBrowser:
                               self.filename_width) for label in labels), default=0)
             self._filename_maximum_key = key
         return self._filename_maximum_value
+
+    def bookmark_query_focused(self):
+        return bool(self.screen_stack and isinstance(self.screen_stack[-1][0], BookmarksView)
+                    and self.app.layout.has_focus(self.screen_stack[-1][0].query))
 
     def help_search_focused(self):
         return bool(self.screen_stack and isinstance(self.screen_stack[-1][0], HelpView)
@@ -4126,7 +4142,9 @@ class DriveBrowser:
         self.app.create_background_task(launch())
     # OPEN THE SELECTION USING THE DESKTOPS CONFIGURED FILE ASSOCIATION ]
     def selected_action_path(self):
-        """Prefer an Info duplicate, falling back to the main selection."""
+        """Use the active bookmark, or the main Info duplicate and Files selection."""
+        if self.screen_stack and isinstance(self.screen_stack[-1][0], BookmarksView):
+            return self.screen_stack[-1][0].current()
         path = self.selected_path()
         if path is None and self.rows and self.current_name() != '..':
             path = self.rows[self.selected]['node'].id
@@ -4660,13 +4678,19 @@ class DriveBrowser:
         temporary = BOOKMARKS_PATH.with_suffix('.json.tmp')
         self.bookmark_index = max(0, min(self.bookmark_index, len(self.bookmarks) - 1))
         state = {'bookmarks': self.bookmarks, 'selected_index': self.bookmark_index}
+        self.bookmark_tags = {path: self.bookmark_tags[path] for path in self.bookmarks
+                              if self.bookmark_tags.get(path)}
+        if not self.show_bookmark_tags:
+            state['show_tags'] = False
+        if self.bookmark_tags:
+            state['tags'] = {path: ''.join(sorted(tags)) for path, tags in self.bookmark_tags.items()}
         temporary.write_text(json.dumps(state, ensure_ascii=False) + '\n', encoding='utf-8')
         temporary.replace(BOOKMARKS_PATH)
     # SAVE BOOKMARKS FOR DRIVE BROWSER ]
     # TOGGLE BOOKMARK FOR DRIVE BROWSER [
     def toggle_bookmark(self):
         if self.screen_stack and isinstance(self.screen_stack[-1][0], BookmarksView):
-            self.screen_stack[-1][0].remove()
+            self.screen_stack[-1][0].remove(current_only=True)
             return
         path = None
         for screen, _ in reversed(self.screen_stack):
@@ -4860,6 +4884,8 @@ class DriveBrowser:
         screen = self.screen_stack[-1][0] if self.screen_stack else None
         if isinstance(screen, (HelpView, TrashHelpView)):
             screen.close()
+        elif isinstance(screen, BookmarksView):
+            self.push(HelpView(self, 'Bookmarks', [], entries=screen.help_entries()))
         elif isinstance(screen, NewFileView):
             self.push(HelpView(self, 'New file · F1 or Esc close', [
                 'Type a filename in the current folder. Enter creates it. Esc cancels.',
@@ -5367,7 +5393,7 @@ def main_help(display_mode):
         '[#ff8800]Ctrl+S[/#ff8800] (Files): Quick filename prefix search; type to select, Ctrl+S/Down next, Up previous, Enter open best match · Esc finish',
         '[#ff8800]F7[/#ff8800]: Drive paths and fragment statistics · Enter jumps to the selected path · F7/Esc close',
         '[#ff8800]b / j[/#ff8800]: Toggle selected file/directory bookmark / editable bookmarks (all screens)',
-        'Bookmarks · 1–9 jump, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
+        'Bookmarks · 1–9 toggle tags, Shift+Left/Right cycles tabs, 0 shows all, Enter opens or saves the path, e edits, Delete removes, Tab/Shift+Tab change focus, Esc closes',
         '[#ff8800]Ctrl+O[/#ff8800]: Open selected file/directory with the system default app',
         '[#ff8800]f[/#ff8800] (Files or Quick View focus): Toggle real-path filtered/all duplicates; shown/total excludes selected path, all mode retains its aliases',
         'Quick View duplicates: click a row or Tab to info; Up/Down select duplicate rows, PageUp/PageDown move ten duplicates, Home/End select first/last; Shift+PageUp/PageDown move the hex/string file offset; Right/Enter or double-click jumps to the duplicate, Left returns to Files. Without duplicates, text scrolls normally.',
@@ -5579,7 +5605,7 @@ class PTScreen:
         self.keys = KeyBindings()
         self.bind(['x'], browser.toggle_path_prefixes, eager=True,
                   filter=Condition(lambda: not browser.help_search_focused() and not isinstance(self, (PathCommandView, ConversionView, NewFileView, TreeEditorView)) and (not isinstance(self, BookmarksView) or
-                      not (browser.app.layout.has_focus(self.path) or browser.app.layout.has_focus(self.number)))))
+                      not (browser.bookmark_query_focused() or browser.app.layout.has_focus(self.path) or browser.app.layout.has_focus(self.number)))))
     # INITIALIZE PTSCREEN FOR PTSCREEN ]
     # START PTSCREEN FOR PTSCREEN [
     def start(self):
@@ -6126,6 +6152,11 @@ class BookmarksView(PTScreen):
     # INITIALIZE BOOKMARKS VIEW [
     def __init__(self, browser):
         super().__init__(browser)
+        self.visible = []
+        self.marked = set()
+        self.tab = ''
+        self.show_tags = browser.show_bookmark_tags
+        self.show_offline = True
         self.table = RowsControl(self.rows, changed=self.preview)
         self.horizontal = HorizontalBar(self.table)
         horizontal_keys(self, self.horizontal)
@@ -6135,19 +6166,46 @@ class BookmarksView(PTScreen):
         self.original_info_directory = browser.info_directory
         self.number = TextArea(height=1, multiline=False, prompt='Number: ')
         self.path = TextArea(height=1, multiline=False, prompt='Path: ', style='class:literal')
+        self.path_filter = ''
+        self.filtering = False
+        self.no_match = False
+        self.query = TextArea(height=1, multiline=False, style='class:literal')
+        self.query.buffer.on_text_changed += self.query_changed
+        editing = has_focus(self.query)
+        self.bind(['enter'], self.open_match, filter=editing, eager=True)
+        self.bind(['tab'], lambda: browser.app.layout.focus(self.table), filter=editing, eager=True)
+        self.bind(['down'], lambda: self.find_match(1), filter=editing, eager=True)
+        self.bind(['up'], lambda: self.find_match(-1), filter=editing, eager=True)
+        self.bind(['c-u'], lambda: setattr(self.query, 'text', ''), filter=editing, eager=True)
         self.focus = self.table
-        self.bind(['escape'], self.close, eager=True)
-        self.bind(['tab'], lambda: browser.app.layout.focus_next())
+        self.bind(['escape'], self.escape, eager=True)
+        self.bind(['tab'], lambda: browser.app.layout.focus_next(), filter=~editing)
         self.bind(['s-tab'], lambda: browser.app.layout.focus_previous())
         self.bind(['enter'], self.choose, filter=has_focus(self.table) | has_focus(self.number), eager=True)
         self.bind(['enter'], self.save, filter=has_focus(self.path), eager=True)
         self.bind(['delete'], self.remove, filter=has_focus(self.table), eager=True)
         self.bind(['e'], lambda: browser.app.layout.focus(self.path), filter=has_focus(self.table))
         table_bindings(self, self.table)
+        actions = {
+            'h': browser.show_context_help,
+            '/': lambda: self.begin_query(False), 'f': lambda: self.begin_query(True),
+            'c-x': browser.copy_path, 'c-f': browser.open_location,
+            's-up': lambda: self.jump_folder(-1), 's-down': lambda: self.jump_folder(1),
+            'o': self.toggle_offline, 'v': self.toggle_labels,
+            's-left': lambda: self.cycle_tab(-1), 's-right': lambda: self.cycle_tab(1),
+        }
+        for key, action in actions.items():
+            self.bind([key], action, eager=True, filter=has_focus(self.table))
+        for key in (' ', 'insert', '*', '+', '-'):
+            self.bind([key], lambda key=key: self.mark(key), eager=True, filter=has_focus(self.table))
+        # Standard terminals report Shift+8 and the invert-all key as the same '*'.
+        for digit, symbol in zip('12345679', '!@#$%^&('):
+            self.bind([symbol], lambda d=digit: self.select_tag(d), eager=True, filter=has_focus(self.table))
+        self.bind(['0'], lambda: self.set_tab(''), eager=True, filter=has_focus(self.table))
         for digit in '123456789':
-            self.bind([digit], lambda digit=digit: browser.go_bookmark(int(digit) - 1),
-                      eager=True, filter=has_focus(self.table) & Condition(lambda: len(browser.bookmarks) <= 9))
+            self.bind([digit], lambda d=digit: self.toggle_tag(d), eager=True, filter=has_focus(self.table))
         self.container = HSplit([
+            Window(FormattedTextControl(self.tabs), height=1, style='class:header'),
             VSplit([
                 Frame(HSplit([Window(self.table, right_margins=[ScrollbarMargin()]),
                               Window(self.horizontal, height=1)]), title='Bookmarks',
@@ -6168,7 +6226,15 @@ class BookmarksView(PTScreen):
             self.number, self.path,
             VSplit([Button('Go', handler=self.choose), Button('Save path', handler=self.save),
                     Button('Remove', handler=self.remove), Button('Close', handler=self.close)], height=1),
-            Window(FormattedTextControl('Arrows/click: preview · Enter: go · e: edit path · b/Delete: remove · Tab: fields'), height=1),
+            ConditionalContainer(VSplit([
+                Window(FormattedTextControl(lambda: 'Filter: ' if self.filtering else
+                                            'Search (no match): ' if self.no_match else 'Search: '),
+                       dont_extend_width=True, style='class:header'),
+                self.query,
+            ], height=1), filter=editing),
+            ConditionalContainer(Window(FormattedTextControl(
+                'F1/h Help · / Search · f Filter · 1–9 Tag · 0 All · Shift+←/→ Tabs · o Offline · ^X Copy · ^F Folder'),
+                height=1), filter=~editing),
         ], key_bindings=self.keys)
         self.refresh()
     # INITIALIZE BOOKMARKS VIEW ]
@@ -6183,29 +6249,208 @@ class BookmarksView(PTScreen):
         self.browser.video_epoch += 1
         self.browser.pop(self)
         if not jumping:
-            self.browser.show_info(directory=self.original_info_directory)
+            previous = self.browser.screen_stack[-1][0] if self.browser.screen_stack else None
+            if isinstance(previous, BookmarksView):
+                previous.refresh(previous.current())
+            else:
+                self.browser.show_info(directory=self.original_info_directory)
     # CLOSE BOOKMARKS VIEW ]
-    # BUILD DISPLAY ROWS FOR BOOKMARKS VIEW [
+    def help_entries(self):
+        groups = {
+            'Browse': [
+                ('Up Down', 'Preview adjacent row'), ('Shift+Up Shift+Down', 'Skip siblings with the same parent. Up lands on the previous folder’s last row, Down on the next folder’s first.'),
+                ('PageUp PageDown', 'Move ten rows'), ('Home End', 'First or last row'),
+                ('Left Right', 'Pan paths'), ('Enter', 'Open bookmark'),
+                ('Tab Shift+Tab', 'Focus fields and buttons. Type a visible number then Enter to open.'),
+                ('/', 'Search paths. Up and Down cycle matches. Enter opens the match. In Help, / searches shortcuts.'),
+                ('f', 'Filter paths as you type. Enter opens the highlighted row. Tab keeps the filter. Esc clears it.'),
+                ('Ctrl+X', 'Copy the current bookmark’s absolute path'),
+                ('Ctrl+F', 'Open the folder or reveal the file in the desktop file manager'),
+                ('e', 'Edit path and save with Enter'), ('p', 'Play or stop preview'),
+                ('o', 'Show or hide offline targets'), ('x', 'Toggle path prefixes')],
+            'Tags': [('0', 'All bookmarks'), ('1–9', 'Toggle tag on current bookmark'),
+                     ('Shift+Left Shift+Right', 'Cycle tabs or click a tab to open it directly.'),
+                     ('Shift+1–7,9', 'Invert marks for this tag. For tag 8, open tab 8 and press * to invert visible marks.'),
+                     ('v', 'Show or hide tag digits')],
+            'Selection': [('Space', 'Toggle mark'), ('Insert', 'Toggle mark and advance'),
+                          ('+', 'Mark all visible'), ('-', 'Clear marks'), ('*', 'Invert visible marks'),
+                          ('Delete', 'Remove marked bookmarks or current row. Filters clear marks.'),
+                          ('b', 'Remove only current bookmark'), ('Esc', 'Close bookmarks')],
+        }
+        entries = []
+        for section, items in groups.items():
+            for label, text in items:
+                if label == '1–9':
+                    choices = tuple('123456789')
+                elif label == 'Shift+1–7,9':
+                    choices = tuple('Shift+' + d for d in '12345679')
+                else:
+                    choices = tuple(label.split())
+                    label = label.replace(' ', '/').replace('Shift+Up/Shift+Down', 'Shift+↑/↓').replace(
+                        'Shift+Left/Shift+Right', 'Shift+←/→')
+                description = f'{label}: {text}'
+                if len(choices) > 1:
+                    description += '\nEnter to choose a key.'
+                entries.append(HelpEntry(label, text, description, section, choices=choices))
+        return entries
+
+    def tabs(self):
+        def click(event, tag):
+            if event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+                self.browser.app.layout.focus(self.table)
+                self.set_tab(tag)
+
+        tabs = [('reverse bold' if tag == self.tab else '', f' {tag or "All"} ',
+                 lambda event, tag=tag: click(event, tag)) for tag in ['', *'123456789']]
+        status = f'  {len(self.visible)} shown · {len(self.marked)} marked · {"all drives" if self.show_offline else "online only"}'
+        if self.path_filter:
+            status = f'  Filter: {safe_text(self.path_filter)}' + status
+        return tabs + [('', status)]
+
+    def open_match(self):
+        if self.visible and not self.no_match:
+            self.browser.go_bookmark(self.browser.bookmarks.index(self.current()))
+
+    def begin_query(self, filtering):
+        self.filtering = filtering
+        self.no_match = False
+        self.query.text = self.path_filter if filtering else ''
+        self.query.buffer.cursor_position = len(self.query.text)
+        self.browser.app.layout.focus(self.query.control)
+
+    def escape(self):
+        editing = self.browser.app.layout.has_focus(self.query)
+        if not editing and not self.path_filter:
+            self.close()
+            return
+        if self.path_filter and (not editing or self.filtering):
+            self.path_filter = ''
+            self.refresh(self.current())
+        self.browser.app.layout.focus(self.table)
+
+    def matches(self, path, needle):
+        return needle in path.casefold() or needle in self.browser.display_path(path).casefold()
+
+    def query_changed(self, buffer):
+        if self.filtering:
+            if self.path_filter != buffer.text:
+                self.path_filter = buffer.text
+                self.marked.clear()
+                self.refresh(self.current())
+        else:
+            self.find_match(0)
+
+    def find_match(self, direction):
+        if self.filtering:
+            self.table.move(direction)
+            return
+        needle = self.query.text.casefold()
+        self.no_match = False
+        if not needle:
+            return
+        for offset in range(len(self.visible)):
+            index = ((self.table.index + direction * (offset + 1)) % len(self.visible)
+                     if direction else offset)
+            if self.matches(self.visible[index], needle):
+                if index != self.table.index:
+                    self.table.move(index - self.table.index)
+                return
+        self.no_match = True
+
+    def toggle_labels(self):
+        self.show_tags = self.browser.show_bookmark_tags = not self.show_tags
+        self.browser.save_bookmarks()
+
+    def toggle_offline(self):
+        self.show_offline = not self.show_offline
+        self.marked.clear()
+        self.refresh(self.current())
+
+    def current(self):
+        return self.visible[self.table.index] if self.visible else None
+
+    def set_tab(self, digit):
+        self.tab = digit
+        self.marked.clear()
+        self.refresh(self.current())
+
+    def cycle_tab(self, step):
+        tabs = ['', *'123456789']
+        self.set_tab(tabs[(tabs.index(self.tab) + step) % len(tabs)])
+
+    def select_tag(self, digit):
+        tags = self.browser.bookmark_tags
+        self.marked.symmetric_difference_update(p for p in self.visible if digit in tags.get(p, ''))
+
+    def toggle_tag(self, digit):
+        path = self.current()
+        if path:
+            self.browser.bookmark_tags.setdefault(path, set()).symmetric_difference_update({digit})
+            self.browser.save_bookmarks()
+            if digit == self.tab:
+                self.refresh(path)
+
+    def mark(self, key):
+        if not self.visible:
+            return
+        if key == '+':
+            self.marked.update(self.visible)
+        elif key == '-':
+            self.marked.clear()
+        elif key == '*':
+            self.marked.symmetric_difference_update(self.visible)
+        else:
+            self.marked.symmetric_difference_update({self.current()})
+            if key == 'insert':
+                self.table.move(1)
+
+    def jump_folder(self, step):
+        if not self.visible:
+            return
+        # Directory bookmarks are siblings too, even on disconnected images.
+        parent = os.path.dirname(self.current().rstrip('/'))
+        index = self.table.index + step
+        while 0 <= index < len(self.visible):
+            if os.path.dirname(self.visible[index].rstrip('/')) != parent:
+                self.table.move(index - self.table.index)
+                return
+            index += step
+
     def rows(self):
         result = []
-        for i, path in enumerate(self.browser.bookmarks, 1):
+        width = len(str(len(self.visible)))
+        for i, path in enumerate(self.visible, 1):
             online = os.path.exists(get_real_path(path))
-            result.append([('', f'{i}. '), ('class:green' if online else 'class:red', '●'),
-                           ('class:literal', ' ' + safe_text(self.browser.display_path(path)))])
+            row = [('class:bookmark bold', '*' if path in self.marked else ' '),
+                   ('', f'{i:{width}}. '), ('class:green' if online else 'class:red', '●')]
+            if self.show_tags:
+                tags = self.browser.bookmark_tags.get(path, '')
+                label = ''.join(d if d in tags else ' ' for d in '123456789')
+                row.append(('class:bookmark bold', ' ' + label))
+            row.append(('class:literal', ' ' + safe_text(self.browser.display_path(path))))
+            result.append(row)
         return result
-    # BUILD DISPLAY ROWS FOR BOOKMARKS VIEW ]
-    # REFRESH BOOKMARKS VIEW [
-    def refresh(self):
-        self.table.index = max(0, min(self.table.index, len(self.browser.bookmarks) - 1))
-        self.list.text = '\n'.join(f'{i}. {safe_text(self.browser.display_path(path))}' for i, path in enumerate(self.browser.bookmarks, 1)) or 'No bookmarks.'
+
+    def refresh(self, preferred=None):
+        needle = self.path_filter.casefold()
+        self.visible = [p for p in self.browser.bookmarks
+                        if (not self.tab or self.tab in self.browser.bookmark_tags.get(p, ''))
+                        and (not needle or self.matches(p, needle))
+                        and (self.show_offline or os.path.exists(get_real_path(p)))]
+        self.marked.intersection_update(self.visible)
+        self.table.index = (self.visible.index(preferred) if preferred in self.visible else
+                            max(0, min(self.table.index, len(self.visible) - 1)))
+        self.list.text = '\n'.join(f'{i}. {safe_text(self.browser.display_path(path))}' for i, path in enumerate(self.visible, 1)) or 'No bookmarks.'
+        self.number.text = ''
         self.preview()
-    # REFRESH BOOKMARKS VIEW ]
-    # SHOW THE SELECTED BOOKMARK QUICK VIEW [
+
     def preview(self):
-        if self.browser.bookmark_index != self.table.index:
-            self.browser.bookmark_index = self.table.index
-            self.browser.save_bookmarks()
-        if not self.browser.bookmarks:
+        if self.visible:
+            index = self.browser.bookmarks.index(self.current())
+            if self.browser.bookmark_index != index:
+                self.browser.bookmark_index = index
+                self.browser.save_bookmarks()
+        else:
             self.browser.stop_video()
             self.browser.video_epoch += 1
             self.browser.video_path = None
@@ -6213,9 +6458,10 @@ class BookmarksView(PTScreen):
             self.browser.image_preview_node = None
             self.path.text = ''
             self.browser.preview_bookmark_path = None
-            self.details.text = 'No bookmarks. Select a file and press b.'
+            self.details.text = ('No matching bookmarks. 0 shows all tags. o toggles offline targets.'
+                                 if self.browser.bookmarks else 'No bookmarks. Select a file and press b.')
             return
-        path = self.browser.bookmarks[self.table.index]
+        path = self.current()
         self.path.text = self.browser.display_path(path)
         self.number.text = ''
         self.browser.preview_bookmark_path = normalize_bookmark_path(path)
@@ -6243,11 +6489,12 @@ class BookmarksView(PTScreen):
         self.invalidate()
     # SHOW THE SELECTED BOOKMARK QUICK VIEW ]
     # REMOVE THE SELECTED BOOKMARK [
-    def remove(self):
-        if self.browser.bookmarks:
-            self.browser.bookmarks.pop(self.table.index)
+    def remove(self, current_only=False):
+        if self.visible:
+            targets = {self.current()} if current_only or not self.marked else self.marked.copy()
+            self.browser.bookmarks[:] = [p for p in self.browser.bookmarks if p not in targets]
             self.browser.save_bookmarks()
-            self.refresh()
+            self.refresh(self.current())
             self.invalidate()
     # REMOVE THE SELECTED BOOKMARK ]
     # SAVE BOOKMARKS VIEW [
@@ -6256,21 +6503,31 @@ class BookmarksView(PTScreen):
         if not path.startswith('/') or self.browser.vfs.get_from_path(path) is None:
             self.details.text = 'Enter an existing absolute VFS path (file or directory).'
             return
-        if path in self.browser.bookmarks and self.browser.bookmarks.index(path) != self.table.index:
+        path = normalize_bookmark_path(path)
+        old = self.current()
+        if path in self.browser.bookmarks and path != old:
             self.details.text = 'That path is already bookmarked.'
             return
-        if self.browser.bookmarks:
-            self.browser.bookmarks[self.table.index] = path
+        if old:
+            self.browser.bookmarks[self.browser.bookmarks.index(old)] = path
+            if old in self.browser.bookmark_tags:
+                self.browser.bookmark_tags[path] = self.browser.bookmark_tags.pop(old)
+            if old in self.marked:
+                self.marked.remove(old)
+                self.marked.add(path)
         else:
             self.browser.bookmarks.append(path)
+            if self.tab:
+                self.browser.bookmark_tags[path] = {self.tab}
         self.browser.save_bookmarks()
-        self.refresh()
+        self.refresh(path)
         self.browser.app.layout.focus(self.table)
     # SAVE BOOKMARKS VIEW ]
     # CHOOSE BOOKMARKS VIEW [
     def choose(self):
         index = int(self.number.text) - 1 if self.number.text.isdecimal() else self.table.index
-        self.browser.go_bookmark(index)
+        if 0 <= index < len(self.visible):
+            self.browser.go_bookmark(self.browser.bookmarks.index(self.visible[index]))
     # CHOOSE BOOKMARKS VIEW ]
 # EDIT BOOKMARK TARGETS AND PREVIEW SELECTED FILES ]
 def delete_popup(browser, title, body, buttons, content_width, keys):
@@ -7795,11 +8052,12 @@ class PathCommandView(PTScreen):
 # ENTER A DIRECTORY PATH WITHOUT GLOBAL SHORTCUT INTERCEPTION ]
 # DISPLAY SCROLLABLE CONTEXT HELP [
 class HelpView(PTScreen):
-    def __init__(self, browser, title, lines):
+    def __init__(self, browser, title, lines, entries=None):
         super().__init__(browser)
         self.origin_control = browser.app.layout.current_control
-        self.entries = help_entries(lines, plain_markup)
+        self.entries = entries if entries is not None else help_entries(lines, plain_markup)
         self.query = ''
+        self.expanded_help = None
         self.index = 0
         self.filtered = list(self.entries)
         self.search = TextArea(height=1, multiline=False, prompt='/ Search: ')
@@ -7848,6 +8106,13 @@ class HelpView(PTScreen):
         if not self.filtered:
             return
         entry = self.filtered[self.index]
+        if len(entry.choices) > 1:
+            self.expanded_help = self.filtered, self.index
+            self.filtered = [HelpEntry(key, entry.short, f'{key}: {entry.short}', entry.section)
+                             for key in entry.choices]
+            self.browser.app.layout.focus(self.grid)
+            self.select(0)
+            return
         key = shortcut_key(entry.key)
 
         def applied():
@@ -7868,7 +8133,9 @@ class HelpView(PTScreen):
             self.close()
             if self.browser.screen_stack:
                 context = self.browser.screen_stack[-1][0]
-                if isinstance(context, ScannerView):
+                if isinstance(context, BookmarksView):
+                    self.browser.app.layout.focus(context.table)
+                elif isinstance(context, ScannerView):
                     if entry.key == 'Enter':
                         focus = (context.byte_limit if self.origin_control is context.byte_limit.control
                                  else context.limit)
@@ -7897,14 +8164,19 @@ class HelpView(PTScreen):
     def escape(self):
         if self.browser.app.layout.has_focus(self.search):
             self.browser.app.layout.focus(self.grid)
+        elif self.expanded_help:
+            self.filtered, index = self.expanded_help
+            self.expanded_help = None
+            self.select(index)
         else:
             self.close()
 
     def filter_entries(self):
+        self.expanded_help = None
         self.query = self.search.text
         query = self.query.casefold()
         self.filtered = [entry for entry in self.entries if query in
-                         (entry.section + ' ' + entry.key + ' ' + entry.short + ' ' + entry.description).casefold()]
+                         (entry.section + ' ' + entry.key + ' ' + ' '.join(entry.choices) + ' ' + entry.short + ' ' + entry.description).casefold()]
         self.index = 0
         self.window.vertical_scroll = 0
         self.preview()

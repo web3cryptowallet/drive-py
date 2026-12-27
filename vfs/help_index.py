@@ -15,13 +15,16 @@ class HelpEntry:
     description: str
     section: str = 'Files'
     local: bool = False
+    choices: tuple[str, ...] = ()
 
 
 def shortcut_key(label):
     """Translate a displayed shortcut into its normal application key."""
     key = {'Space': ' ', 'Enter': 'c-m', 'Tab': 'c-i', 'Esc': 'escape',
            'Backspace': 'c-h'}.get(label, label)
-    if key.startswith('Ctrl+'):
+    if key.startswith('Ctrl+Shift+'):
+        key = 'c-s-' + key[11:].lower()
+    elif key.startswith('Ctrl+'):
         key = 'c-' + key[5:].lower()
     elif key.startswith('Shift+'):
         suffix = key[6:]
@@ -225,6 +228,8 @@ class HelpIndexControl(UIControl):
                 elif 0 <= index < len(entries):
                     entry = entries[index]
                     key_width = min(12, max(1, cell_width // 3))
+                    if len(entry.choices) > 1:
+                        key_width = min(max(1, cell_width - 5), len(entry.key))
                     fragments += highlighted(clip(entry.key, key_width), self.view.query,
                                              style + (' bold' if style else ' fg:#ff8800'))
                     fragments.append((style, ' '))

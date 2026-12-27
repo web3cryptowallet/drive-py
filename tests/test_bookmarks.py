@@ -1,6 +1,7 @@
 """Bookmark keys and duplicate activation through real terminal input."""
 # IMPORT TEST BOOKMARKS DEPENDENCIES [
 import asyncio
+import json
 import importlib.util
 from pathlib import Path
 import unittest
@@ -26,6 +27,255 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
     # PREPARE TEST FIXTURES FOR BOOKMARK TESTS ]
+    async def test_bookmark_copy_and_open_folder_use_filtered_cursor(self):
+        fs = VirtualFS({'files': {'one/a.txt': {'a:1'}, 'two/b.txt': {'b:1'}}})
+        folder = Path(self.storage.name) / 'mapped folder'
+        folder.mkdir()
+        file = folder / 'b.txt'
+        file.touch()
+        locations = {'/two': str(folder), '/two/b.txt': str(file)}
+        with create_pipe_input() as pipe, patch.object(tui, 'get_real_path', side_effect=lambda p: locations.get(p, p)):
+            browser = tui.DriveBrowser(fs, input=pipe, output=DummyOutput())
+            browser.bookmarks = ['/one/a.txt', '/two', '/two/b.txt']
+            browser.bookmark_tags = {'/two': {'1'}, '/two/b.txt': {'1'}}
+            menu = tui.BookmarksView(browser)
+            browser.push(menu)
+            menu.set_tab('1')
+            task = asyncio.create_task(browser.app.run_async())
+
+            async def send(keys):
+                pipe.send_text(keys)
+                await asyncio.sleep(.12)
+
+            try:
+                with patch.object(browser, 'copy_text') as copy, patch('sys.platform', 'linux'), \
+                     patch.object(tui.subprocess, 'run') as run, patch('vfs.desktop.activate_file_manager'), \
+                     patch('vfs.desktop.reveal_file') as reveal:
+                    await send('\x18\x06')
+                    copy.assert_called_once_with(str(folder))
+                    self.assertEqual(run.call_args.args[0], ['xdg-open', str(folder)])
+                    await send(' \x1b[B\x18\x06')
+                    copy.assert_called_with(str(file))
+                    reveal.assert_called_once_with(str(file))
+                    self.assertEqual(menu.marked, {'/two'})
+                    menu.set_tab('9')
+                    await send('\x18\x06')
+                    self.assertEqual(copy.call_count, 2)
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(reveal.call_count, 1)
+                    self.assertIs(browser.screen_stack[-1][0], menu)
+            finally:
+                browser.app.exit()
+                await task
+
+    async def test_bookmark_tabs_without_ctrl_digits(self):
+        from types import SimpleNamespace
+        paths = [f'/dir/file{d}' for d in '123456789']
+        self.bookmark_file.write_text(tui.json.dumps({
+            'bookmarks': paths,
+            'tags': {path: path[-1] for path in paths},
+        }))
+        with create_pipe_input() as pipe:
+            output = DummyOutput()
+            writes = []
+            output.write_raw = writes.append
+            browser = tui.DriveBrowser(VirtualFS({'files': {}}), input=pipe, output=output)
+            menu = tui.BookmarksView(browser)
+            browser.push(menu)
+            keys = {getattr(key, 'value', key) for binding in menu.keys.bindings for key in binding.keys}
+            self.assertTrue(keys.isdisjoint({prefix + d for prefix in ('c-', 'c-s-') for d in '123456789'}))
+            self.assertTrue(keys.isdisjoint({'c-@', 'c-\\', 'c-]', 'c-^', 'c-_', 'c-h'}))
+            task = asyncio.create_task(browser.app.run_async())
+
+            async def send(keys):
+                pipe.send_text(keys)
+                await asyncio.sleep(.08)
+
+            try:
+                await asyncio.sleep(.1)
+                event = SimpleNamespace(event_type=tui.MouseEventType.MOUSE_UP, button=tui.MouseButton.LEFT)
+                for index, (_, _, handler) in enumerate(menu.tabs()[:-1]):
+                    handler(event)
+                    self.assertEqual(menu.visible, [paths[index - 1]] if index else paths)
+                await send('\x1b[1;2D*')
+                self.assertEqual(menu.marked, {paths[7]})
+                await send('0')
+                self.assertEqual(menu.visible, paths)
+                await send('h')
+                view = browser.screen_stack[-1][0]
+                labels = [entry.key for entry in view.entries]
+                self.assertEqual(len(labels), len(set(labels)))
+                self.assertEqual({label for label in labels if label.startswith('Ctrl+')}, {'Ctrl+X', 'Ctrl+F'})
+                view.select(labels.index('1–9'))
+                await send('\r')
+                self.assertEqual([entry.key for entry in view.filtered], list('123456789'))
+                await send('h')
+                for editor in [menu.number, menu.path]:
+                    browser.app.layout.focus(editor)
+                    editor.text = '123'
+                    editor.buffer.cursor_position = 3
+                    await send('\x7f\x08')
+                    self.assertEqual(editor.text, '1')
+                    self.assertEqual(menu.tab, '')
+                self.assertEqual(browser.bookmark_tags, {p: {p[-1]} for p in paths})
+                self.assertNotIn('\x1b[>1u', writes)
+                self.assertNotIn('\x1b[>4;2m', writes)
+            finally:
+                browser.app.exit()
+                await task
+
+    async def test_jump_skips_sibling_directory_bookmarks(self):
+        paths = ['/home/file', '/home/www/a', '/home/www/b', '/home/www/c',
+                 '/home/src/bin', '/home/src/docs']
+        fs = VirtualFS({'files': {p[1:] + '/item': {'same:3'} for p in paths[1:]}})
+        with create_pipe_input() as pipe:
+            browser = tui.DriveBrowser(fs, input=pipe, output=DummyOutput())
+            browser.bookmarks = paths
+            browser.bookmark_index = 2
+            menu = tui.BookmarksView(browser)
+            self.assertTrue(fs.get_from_path(paths[2]).is_dir)
+            menu.jump_folder(1)
+            self.assertEqual(menu.current(), paths[4])
+            menu.jump_folder(-1)
+            self.assertEqual(menu.current(), paths[3])
+            menu.jump_folder(-1)
+            self.assertEqual(menu.current(), paths[0])
+
+    async def test_search_filter_and_number_width(self):
+        paths = [f'/bjqpx/{i}.txt' for i in range(12)]
+        paths[4] = '/other/4.txt'
+        fs = VirtualFS({'files': {p[1:]: {'same:3'} for p in paths}})
+        with create_pipe_input() as pipe:
+            browser = tui.DriveBrowser(fs, input=pipe, output=DummyOutput())
+            browser.bookmarks = paths.copy()
+            task = asyncio.create_task(browser.app.run_async())
+
+            async def send(keys):
+                pipe.send_text(keys)
+                await asyncio.sleep(.12)
+
+            try:
+                await send('j')
+                menu = browser.screen_stack[-1][0]
+                self.assertEqual(menu.rows()[0][1][1], ' 1. ')
+                await send('v')
+                self.assertEqual(menu.rows()[0][1][1], ' 1. ')
+                await send('/1.TXT')
+                self.assertEqual(menu.current(), paths[1])
+                self.assertEqual(menu.visible, paths)
+                await send('\x1b[B')
+                self.assertEqual(menu.current(), paths[11])
+                await send('\x1b[Bz\r')
+                self.assertTrue(menu.no_match)
+                self.assertTrue(browser.app.layout.has_focus(menu.query))
+                await send('\x7f\r')
+                self.assertFalse(browser.screen_stack)
+                self.assertEqual(browser.selected_path(), paths[1])
+                await send('j')
+                menu = browser.screen_stack[-1][0]
+                await send('fbjqpx/1')
+                self.assertEqual(menu.visible, [paths[1], *paths[10:]])
+                await send('z\r')
+                self.assertFalse(menu.visible)
+                self.assertTrue(browser.app.layout.has_focus(menu.query))
+                await send('\x7f\t')
+                self.assertEqual(menu.visible, [paths[1], *paths[10:]])
+                await send('\x1b')
+                await asyncio.sleep(.55)
+                self.assertEqual(menu.visible, paths)
+                self.assertEqual(menu.current(), paths[1])
+                browser.bookmarks.append('/other')
+                await send('fother\x1b[B\r')
+                self.assertFalse(browser.screen_stack)
+                self.assertEqual(fs.pwd(), '/other')
+                self.assertEqual(browser.bookmarks[browser.bookmark_index], '/other')
+            finally:
+                browser.app.exit()
+                await task
+
+    async def test_tag_tabs_folder_keys_and_selection(self):
+        paths = ['/one/a.txt', '/one/b.txt', '/two/c.txt', '/three/d.txt']
+        fs = VirtualFS({'files': {p[1:]: {'same:3'} for p in paths}})
+        with create_pipe_input() as pipe:
+            browser = tui.DriveBrowser(fs, input=pipe, output=DummyOutput())
+            browser.bookmarks = paths.copy()
+            task = asyncio.create_task(browser.app.run_async())
+
+            async def send(keys):
+                pipe.send_text(keys)
+                await asyncio.sleep(.08)
+
+            try:
+                await send('j')
+                menu = browser.screen_stack[-1][0]
+                await send('\x1b[1;2B')
+                self.assertEqual(menu.current(), paths[2])
+                await send('\x1b[1;2A')
+                self.assertEqual(menu.current(), paths[1])
+                await send('\x1b[1;2A')
+                self.assertEqual(menu.current(), paths[1])  # No previous folder.
+                await send('\x1b[1;2B')
+                self.assertEqual(menu.current(), paths[2])
+                await send('\x1b[1;2A')
+                self.assertEqual(menu.current(), paths[1])
+                self.assertEqual(menu.rows()[0][3][1], ' ' * 10)
+                await send('1233')
+                self.assertEqual(browser.bookmark_tags[paths[1]], {'1', '2'})
+                await send('v')
+                self.assertFalse(menu.show_tags)
+                self.assertEqual(len(menu.rows()[0]), 4)
+                self.assertFalse(json.loads(self.bookmark_file.read_text())['show_tags'])
+                await send('h')
+                self.assertIsInstance(browser.screen_stack[-1][0], tui.HelpView)
+                await send('h')
+                await send('\x1bOP')
+                self.assertIsInstance(browser.screen_stack[-1][0], tui.HelpView)
+                await send('\x1bOP')
+                await send('!')
+                self.assertEqual(menu.marked, {paths[1]})
+                await send('!')
+                self.assertFalse(menu.marked)
+                await send('\x1b[2~ ')
+                self.assertEqual(menu.marked, set(paths[1:3]))
+                await send('3')
+                self.assertEqual(browser.bookmark_tags[paths[2]], {'3'})
+                self.assertEqual(browser.bookmark_tags[paths[1]], {'1', '2'})
+                await send('\x1b[A3\x1b[1;2C')
+                self.assertEqual(menu.visible, [paths[1]])
+                self.assertFalse(menu.marked)
+                await send('\x1b[1;2D')
+                self.assertEqual(menu.visible, paths)
+                await send('\x1b[1;2C')
+                self.assertEqual(menu.visible, [paths[1]])
+                await send('0\x1b[1;2D')
+                self.assertEqual(menu.tab, '9')
+                await send('0\x1b[1;2C\x1b[1;2C\x1b[1;2C')
+                self.assertEqual(menu.visible, paths[1:3])
+                await send('+*')
+                self.assertFalse(menu.marked)
+                await send('+-')
+                self.assertFalse(menu.marked)
+                with patch.object(tui, 'get_real_path', side_effect=lambda p: '/' if p == paths[2] else '/missing-drive-test'):
+                    await send('o')
+                    self.assertEqual(menu.visible, [paths[2]])
+                    await send('o')
+                with create_pipe_input() as other:
+                    restored = tui.DriveBrowser(fs, input=other, output=DummyOutput())
+                    self.assertEqual(restored.bookmark_tags[paths[1]], set('123'))
+                    self.assertFalse(tui.BookmarksView(restored).show_tags)
+                await send('v')
+                self.assertTrue(json.loads(self.bookmark_file.read_text()).get('show_tags', True))
+                with patch.dict(browser.bookmark_tags, {paths[2]: set('239')}):
+                    self.assertEqual([row[3][1] for row in menu.rows()], [' 123      ', '  23     9'])
+                await send('+\x1b[3~')
+                self.assertEqual(browser.bookmarks, [paths[0], paths[3]])
+                self.assertFalse(browser.bookmark_tags)
+                await send('0')
+                self.assertEqual(menu.visible, browser.bookmarks)
+            finally:
+                browser.app.exit()
+                await task
+
     async def test_preview_bookmark_button_targets_displayed_item(self):
         from types import SimpleNamespace
         fs = VirtualFS({'files': {'one/a.txt': {'same:3'}, 'two/b.txt': {'other:3'}}})
@@ -71,7 +321,7 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                     await send('b')
                     self.assertEqual(browser.bookmarks, ['/one'])
                     await send('j')
-                    await send('1')
+                    await send('\r')
                     self.assertFalse(browser.screen_stack)
                     self.assertEqual(fs.pwd(), '/one')
                 scanner = tui.ScannerView(browser, startup=False)
@@ -82,7 +332,7 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(browser.bookmarks, [])
                 await send('b')
                 await send('j')
-                await send('1')
+                await send('\r')
                 for _ in range(100):
                     if not browser.screen_stack:
                         break
@@ -96,7 +346,7 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 menu.path.text = '/one'
                 menu.save()
                 self.assertIn('1. /one', menu.list.text)
-                await send('1')
+                await send('\r')
                 browser.refresh('a.txt')
                 browser.open()
                 self.assertTrue(browser.info_paths)
@@ -248,7 +498,9 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
             browser.bookmarks = ['/one/clip.mov', '/one/a.txt']
             fake = SimpleNamespace(events=Queue(), thread=Mock(), start=Mock(), close=Mock(), seek=Mock())
             poster = {'native': None, 'lines': [[('', 'POSTER')]], 'record': {'file_id': '/one/clip.mov'}}
-            with patch.object(tui, 'VideoPreview', return_value=fake), patch.object(tui, 'prepare_grid_thumbnail', return_value=poster):
+            full_info = fs.get_full_info
+            online = patch.object(fs, 'get_full_info', side_effect=lambda node: dict(full_info(node), exists=True))
+            with online, patch.object(tui, 'VideoPreview', return_value=fake), patch.object(tui, 'prepare_grid_thumbnail', return_value=poster):
                 menu = tui.BookmarksView(browser)
                 browser.push(menu)
                 task = asyncio.create_task(browser.app.run_async())

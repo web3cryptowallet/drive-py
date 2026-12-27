@@ -21,11 +21,30 @@ The live drive scanner and map are documented in
 [FEATURE-realtime-drive-scanner.md](FEATURE-realtime-drive-scanner.md).
 
 
-## README attribution boundary
+## README scope and attribution
 
-Never append new feature details, controls, update notes, or other documentation
-after `*AI-Independet code. Created through human work*` in README.md.
-Keep that attribution as the final nonempty line. Put feature details in the
-appropriate existing README section above the attribution, or in help.md and
-the relevant FEATURE-*.md document. Before finishing a README edit, verify
-that no content follows the attribution.
+Keep README.md concise. Let the screenshots follow the project overview
+directly. Keep the TUI launch command, usage examples and Help link together.
+Put shortcuts, feature walkthroughs, plugin setup and configuration details
+in the relevant sections of help.md. Merge with existing guidance to avoid
+duplicates. Record implementation and validation in FEATURE-*.md.
+A feature change alone does not require a README edit. Update the README
+when its overview, prerequisites or quick-start instructions change, or
+when the user explicitly requests it.
+
+Keep these exact final three lines in README.md, including the blank line.
+
+```markdown
+- [bitchatX21](https://github.com/goldenwebb/bitchatX21) a better version of Bitchat for iOS
+
+*AI-Independet code. Created through human work*
+```
+
+Keep the recommended projects together. Never insert notes, controls, credits
+or other text between the final project and the attribution or after it.
+Verify the exact ending after every README edit.
+
+## Help views
+
+Use colored help in every view. Reuse the shared Help theme and its styles for
+keys, headings, selection and search matches across all help screens.
