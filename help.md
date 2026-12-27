@@ -234,8 +234,9 @@ selecting 1 and 8 shows bookmarks with either tag, including shared matches once
 Active groups have a black background. Multi mode remembers them when you switch
 modes, close Bookmarks or restart the app. Click **All**, press **0** or
 deselect the last group in multi mode to clear the saved selection.
-Compact mode initially shows the last selected group. Changes there leave
-the saved groups intact. Shift+Left/Right always steps to a
+Switching to compact mode shows the last selected group. Opening a file or
+directory keeps that tab for the next time you press **j**, even after a
+restart. Compact tab changes leave the saved multi-mode groups intact. Shift+Left/Right always steps to a
 single tab. If your terminal intercepts Alt, choose the shortcut in bookmark Help. To invert marks
 for tag 8, select only group 8 and press `*`.
 In bookmark Help, press **Enter** to expand a shortcut range and **Esc** to return to the index.

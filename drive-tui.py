@@ -1404,7 +1404,8 @@ class DriveBrowser:
         self.bookmark_index = 0
         self.show_bookmark_tags = True
         self.bookmark_online_only = False
-        self.bookmark_groups = ""
+        self.bookmark_groups = ''
+        self.bookmark_tab = ''
         self.bookmark_tags = {}
         tags = {}
         try:
@@ -1414,6 +1415,9 @@ class DriveBrowser:
                 self.bookmark_index = index if type(index) is int else 0
                 self.show_bookmark_tags = saved.get('show_tags') is not False
                 self.bookmark_online_only = saved.get('online_only') is True
+                tab = saved.get('selected_tab', '')
+                if isinstance(tab, str) and len(tab) == 1 and tab in BOOKMARK_GROUPS:
+                    self.bookmark_tab = tab
                 groups = saved.get('selected_groups', '')
                 if isinstance(groups, str):
                     self.bookmark_groups = ''.join(dict.fromkeys(d for d in groups if d in BOOKMARK_GROUPS))
@@ -4701,6 +4705,8 @@ class DriveBrowser:
                               if self.bookmark_tags.get(path)}
         if not self.show_bookmark_tags:
             state['show_tags'] = False
+            if self.bookmark_tab:
+                state['selected_tab'] = self.bookmark_tab
         if self.bookmark_online_only:
             state['online_only'] = True
         if self.bookmark_groups:
@@ -6181,7 +6187,7 @@ class BookmarksView(PTScreen):
         self.visible = []
         self.marked = set()
         self.show_tags = browser.show_bookmark_tags
-        self.tab = browser.bookmark_groups if self.show_tags else ''
+        self.tab = browser.bookmark_groups if self.show_tags else browser.bookmark_tab
         self.preview_task = None
         self.preview_deadline = 0.
         self.preview_moves = 0
@@ -6409,8 +6415,10 @@ class BookmarksView(PTScreen):
 
     def toggle_labels(self):
         self.show_tags = self.browser.show_bookmark_tags = not self.show_tags
+        if not self.show_tags:
+            self.browser.bookmark_tab = self.tab[-1:]
         self.browser.save_bookmarks()
-        target = self.browser.bookmark_groups if self.show_tags else self.tab[-1:]
+        target = self.browser.bookmark_groups if self.show_tags else self.browser.bookmark_tab
         if self.tab != target:
             self.tab = target
             self.marked.clear()
@@ -6431,9 +6439,11 @@ class BookmarksView(PTScreen):
             self.tab = self.tab.replace(digit, '') if digit in self.tab else self.tab + digit
         else:
             self.tab = digit
-        if self.show_tags and self.browser.bookmark_groups != self.tab:
+        if self.show_tags:
             self.browser.bookmark_groups = self.tab
-            self.browser.save_bookmarks()
+        else:
+            self.browser.bookmark_tab = self.tab
+        self.browser.save_bookmarks()
         self.marked.clear()
         self.refresh(self.current())
 

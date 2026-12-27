@@ -105,6 +105,33 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 browser.app.exit()
                 await task
 
+    async def test_restore_tab_after_opening_file_and_directory(self):
+        fs = VirtualFS({'files': {'one/a.txt': {'a:1'}, 'two/b.txt': {'b:1'}}})
+        with create_pipe_input() as pipe, patch.object(fs, 'start_in_current_directory'):
+            browser = tui.DriveBrowser(fs, input=pipe, output=DummyOutput())
+            browser.bookmarks = ['/one', '/two/b.txt', '/one/a.txt']
+            browser.bookmark_tags = {'/one': {'2'}, '/two/b.txt': {'3'}}
+            menu = tui.BookmarksView(browser)
+            browser.push(menu)
+            menu.toggle_labels()
+            for tab, path in [('2', '/one'), ('3', '/two/b.txt'), ('u', '/one/a.txt')]:
+                menu.set_tab(tab)
+                menu.choose()
+                self.assertFalse(browser.screen_stack)
+                self.assertEqual(fs.pwd() if tab == '2' else browser.selected_path(), path)
+                menu = tui.BookmarksView(browser)
+                browser.push(menu)
+                self.assertEqual(menu.tab, tab)
+                self.assertEqual(menu.visible, [path])
+                self.assertEqual(menu.current(), path)
+            menu.set_tab('')
+            self.assertNotIn('selected_tab', json.loads(self.bookmark_file.read_text()))
+            menu.toggle_labels()
+            menu.set_tab('2')
+            menu.set_tab('3')
+            menu.choose()
+            self.assertEqual(tui.BookmarksView(browser).tab, '23')
+
     async def test_remember_multi_groups_and_filtered_cursor(self):
         paths = ['/other', '/nine', '/gap', '/one', '/both']
         self.bookmark_file.write_text(json.dumps({
@@ -127,6 +154,7 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
             menu.set_tab('9')
             menu = reopen()
             self.assertFalse(menu.show_tags)
+            self.assertEqual(menu.tab, '9')
             menu.toggle_labels()
             self.assertEqual(menu.tab, '91')
             menu.set_tab('')
