@@ -211,10 +211,11 @@ path. Bookmarks, tags and cursor position persist in `.bookmarks.json`.
 | 0 | Show all tags |
 | Tab | Reach Number and press Enter to open a visible row by number |
 | 1–9 | Toggle that tag on the current bookmark, even when other rows are marked. Each bookmark can have multiple tags |
-| v | Hide or show nine fixed tag positions. This setting survives restarts |
+| `*` or v | Switch between the lowest tag digit (blank if untagged) and nine tag positions. The mode survives restarts |
+| Alt+1–9 | Select one group in compact mode or toggle individual groups in multi mode |
 | Shift+1–7 or Shift+9 | Invert marks on visible bookmarks with that tag on US keyboards |
 | Space / Insert | Toggle a mark in place or toggle and advance |
-| `+` / `-` / `*` | Mark all visible rows, clear marks or invert marks |
+| `+` / `-` / i | Mark all visible rows, clear marks or invert marks |
 | Delete or Remove | Remove marked bookmarks, or the current bookmark if none are marked |
 | b | Remove only the current bookmark |
 | Esc | Close the view |
@@ -223,9 +224,15 @@ Both path shortcuts use the highlighted row even when other rows are marked.
 Copy works offline. The desktop file manager requires a local target. Use
 **Enter** to navigate inside drive-py.
 
-Click **All** or **1–9** in the top row to select a tab directly. The count
-shows how many bookmarks match. On US keyboards **Shift+8** sends `*`,
-which inverts all visible marks. To mark tag 8, open tab 8 and press `*`.
+Click **1–9** to select groups or **`*`** to switch modes. In multi mode,
+selecting 1 and 8 shows bookmarks with either tag, including shared matches once.
+Active groups have a black background. Multi mode remembers them when you switch
+modes, close Bookmarks or restart the app. Click **All**, press **0** or
+deselect the last group in multi mode to clear the saved selection.
+Compact mode initially shows the last selected group. Changes there leave
+the saved groups intact. Shift+Left/Right always steps to a
+single tab. If your terminal intercepts Alt, use the mouse. To invert marks
+for tag 8, select only group 8 and press **i**.
 In bookmark Help, press **Enter** to expand a shortcut range and **Esc** to return to the index.
 Switching tabs or toggling offline visibility clears marks. Removal leaves files intact.
 

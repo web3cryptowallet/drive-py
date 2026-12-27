@@ -58,6 +58,7 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                     copy.assert_called_with(str(file))
                     reveal.assert_called_once_with(str(file))
                     self.assertEqual(menu.marked, {'/two'})
+                    menu.set_tab('')
                     menu.set_tab('9')
                     await send('\x18\x06')
                     self.assertEqual(copy.call_count, 2)
@@ -67,6 +68,33 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 browser.app.exit()
                 await task
+
+    async def test_remember_multi_groups_and_filtered_cursor(self):
+        paths = ['/other', '/nine', '/gap', '/one', '/both']
+        self.bookmark_file.write_text(json.dumps({
+            'bookmarks': paths, 'tags': {'/nine': '9', '/one': '1', '/both': '19'},
+        }))
+        with create_pipe_input() as pipe:
+            def reopen():
+                return tui.BookmarksView(tui.DriveBrowser(VirtualFS({'files': {}}), input=pipe, output=DummyOutput()))
+
+            menu = reopen()
+            menu.set_tab('9')
+            menu.set_tab('1')
+            menu.table.move(1)
+            self.assertEqual(menu.current(), '/one')
+            self.assertEqual(tui.BookmarksView(menu.browser).tab, '91')
+            menu = reopen()
+            self.assertEqual(menu.visible, ['/nine', '/one', '/both'])
+            self.assertEqual(menu.current(), '/one')
+            menu.toggle_labels()
+            menu.set_tab('9')
+            menu = reopen()
+            self.assertFalse(menu.show_tags)
+            menu.toggle_labels()
+            self.assertEqual(menu.tab, '91')
+            menu.set_tab('')
+            self.assertEqual(reopen().visible, paths)
 
     async def test_bookmark_tabs_without_ctrl_digits(self):
         from types import SimpleNamespace
@@ -94,10 +122,26 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.sleep(.1)
                 event = SimpleNamespace(event_type=tui.MouseEventType.MOUSE_UP, button=tui.MouseButton.LEFT)
-                for index, (_, _, handler) in enumerate(menu.tabs()[:-1]):
+                for index, (_, _, handler) in enumerate(menu.tabs()[:10]):
+                    menu.set_tab('')
                     handler(event)
                     self.assertEqual(menu.visible, [paths[index - 1]] if index else paths)
-                await send('\x1b[1;2D*')
+                await send('\x1b8')
+                self.assertEqual(menu.visible, paths[7:])
+                menu.tabs()[9][2](event)
+                self.assertEqual(menu.visible, paths[7:8])
+                await send('\x1b8')
+                self.assertEqual(menu.visible, paths)
+                await send('\x1b1\x1b9*')
+                self.assertEqual(menu.visible, paths[8:])
+                await send('\x1b2')
+                self.assertEqual(menu.visible, paths[1:2])
+                menu.tabs()[10][2](event)
+                self.assertTrue(menu.show_tags)
+                self.assertEqual(menu.visible, [paths[0], paths[8]])
+                for index in (1, 9, 10):
+                    self.assertEqual(menu.tabs()[index][0], 'bg:#000000 fg:#ffffff bold')
+                await send('0\x1b[1;2D\x1b[1;2Di')
                 self.assertEqual(menu.marked, {paths[7]})
                 await send('0')
                 self.assertEqual(menu.visible, paths)
@@ -223,7 +267,8 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(browser.bookmark_tags[paths[1]], {'1', '2'})
                 await send('v')
                 self.assertFalse(menu.show_tags)
-                self.assertEqual(len(menu.rows()[0]), 4)
+                self.assertEqual(menu.rows()[0][3][1], '  ')
+                self.assertEqual(menu.rows()[1][3][1], ' 1')
                 self.assertFalse(json.loads(self.bookmark_file.read_text())['show_tags'])
                 await send('h')
                 self.assertIsInstance(browser.screen_stack[-1][0], tui.HelpView)
@@ -251,7 +296,7 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(menu.tab, '9')
                 await send('0\x1b[1;2C\x1b[1;2C\x1b[1;2C')
                 self.assertEqual(menu.visible, paths[1:3])
-                await send('+*')
+                await send('+i')
                 self.assertFalse(menu.marked)
                 await send('+-')
                 self.assertFalse(menu.marked)
@@ -265,6 +310,8 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(tui.BookmarksView(restored).show_tags)
                 await send('v')
                 self.assertTrue(json.loads(self.bookmark_file.read_text()).get('show_tags', True))
+                self.assertEqual(menu.visible, paths)
+                await send('\x1b3')
                 with patch.dict(browser.bookmark_tags, {paths[2]: set('239')}):
                     self.assertEqual([row[3][1] for row in menu.rows()], [' 123      ', '  23     9'])
                 await send('+\x1b[3~')
@@ -619,7 +666,10 @@ class BookmarkTests(unittest.IsolatedAsyncioTestCase):
             try:
                 for columns in (120, 80, 121):
                     output.size = Size(rows=30, columns=columns)
-                    browser.app._on_resize()
+                    with patch.object(browser.app.renderer, 'erase') as erase:
+                        for _ in range(5):
+                            browser.app._on_resize()
+                        erase.assert_not_called()
                     await asyncio.sleep(.1)
                     positions = browser.app.renderer._last_screen.visible_windows_to_write_positions
                     left_window = next(w for w in positions if w.content is menu.table)
