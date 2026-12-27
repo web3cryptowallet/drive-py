@@ -13,7 +13,10 @@ import json
 import math
 import os
 import random
-from queue import Full
+from concurrent.futures import Future
+from itertools import islice
+from queue import Full, Queue
+import re
 from threading import Event, RLock, Thread
 import sqlite3
 import stat
@@ -149,9 +152,13 @@ class ScanStore:
     # INITIALIZE SCAN STORE [
     def __init__(self, db):
         self.db = db
+        self.checksum_index = None
         if isinstance(db, SQLiteDBAdapter):
             db.conn.execute("CREATE TABLE IF NOT EXISTS scan_state (kind TEXT, key TEXT, value TEXT, PRIMARY KEY(kind, key))")
             db.conn.commit()
+            self.has_checksum_index = bool(db.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='scan_checksum_paths'"
+            ).fetchone())
         elif not hasattr(db, 'client') and not hasattr(db, 'scan_state'):
             db.scan_state = {}
     # INITIALIZE SCAN STORE ]
@@ -180,27 +187,76 @@ class ScanStore:
         return {(key.decode() if isinstance(key, bytes) else key): json.loads(value)
                 for key, value in rows}
     # ITERATE STORED LIVELOG OR SCANNER RECORDS ]
+    def build_checksum_index(self):
+        db = self.db
+        if isinstance(db, SQLiteDBAdapter):
+            if not self.has_checksum_index:
+                db.conn.execute("CREATE INDEX IF NOT EXISTS scan_checksum_paths "
+                                "ON scan_state(key) WHERE kind='checksum'")
+                self.has_checksum_index = True
+        elif self.checksum_index is None:
+            if hasattr(db, 'client'):
+                if hasattr(db.client, 'hscan_iter'):
+                    keys = (key for key, _ in db.client.hscan_iter('scan_state:checksum'))
+                else:
+                    keys = db.client.hgetall('scan_state:checksum')
+            else:
+                keys = (key for kind, key in db.scan_state if kind == 'checksum')
+            index = {}
+            for key in keys:
+                self._index_path(index, key.decode() if isinstance(key, bytes) else key)
+            self.checksum_index = index
+
+    @staticmethod
+    def _index_path(index, path):
+        parent = path.rpartition('/')[0]
+        index.setdefault(parent, (set(), set()))[0].add(path)
+        while parent:
+            parent, _, name = parent.rpartition('/')
+            children = index.setdefault(parent, (set(), set()))[1]
+            if name in children:
+                break
+            children.add(name)
+
     def checksum_directory(self, directory):
         """Load direct file baselines and names of checksum-only child directories."""
         prefix = directory.rstrip('/') + '/'
         db = self.db
         files, directories = {}, set()
         if isinstance(db, SQLiteDBAdapter):
-            # The (kind, key) primary key bounds this lookup to the directory.
-            # Collapse descendants in SQL: their checksum JSON never enters Python.
-            rows = db.conn.execute("""
-                SELECT DISTINCT
-                    CASE WHEN instr(rest, '/') > 0
-                         THEN substr(rest, 1, instr(rest, '/') - 1) ELSE rest END,
-                    CASE WHEN instr(rest, '/') = 0 THEN value ELSE NULL END
-                FROM (SELECT substr(key, ?) AS rest, value FROM scan_state
-                      WHERE kind='checksum' AND key >= ? AND key < ?)
-                """, (len(prefix) + 1, prefix, prefix[:-1] + '0'))
-            for name, value in rows:
-                if value is None:
-                    directories.add(name)
+            # Seek past each child subtree after seeing its first key. The
+            # primary key also supports these seeks before the first mode ends.
+            hint = 'INDEXED BY scan_checksum_paths' if self.has_checksum_index else ''
+            lower, upper = prefix, prefix[:-1] + '0'
+            while True:
+                rows = db.conn.execute(f"""
+                    SELECT key, value FROM scan_state {hint}
+                    WHERE kind='checksum' AND key >= ? AND key < ? ORDER BY key
+                    """, (lower, upper))
+                for key, value in rows:
+                    name, slash, _ = key[len(prefix):].partition('/')
+                    if slash:
+                        directories.add(name)
+                        lower = prefix + name + '0'
+                        break
+                    files[key] = json.loads(value)
                 else:
-                    files[prefix + name] = json.loads(value)
+                    break
+        elif self.checksum_index is not None:
+            paths, children = self.checksum_index.get(prefix[:-1], ((), ()))
+            directories.update(children)
+            if hasattr(db, 'client') and hasattr(db.client, 'hmget'):
+                keys = list(paths)
+                for offset in range(0, len(keys), 512):
+                    batch = keys[offset:offset + 512]
+                    values = db.client.hmget('scan_state:checksum', batch)
+                    files.update((key, json.loads(value)) for key, value in zip(batch, values)
+                                 if value is not None)
+            else:
+                for key in paths:
+                    value = self.get('checksum', key)
+                    if value is not None:
+                        files[key] = value
         else:
             if hasattr(db, 'client'):
                 # SCAN avoids materializing the entire Redis hash in one response.
@@ -231,6 +287,8 @@ class ScanStore:
             with db.write_transaction():
                 result = db.conn.execute('DELETE FROM scan_state WHERE kind=? AND key=?', (kind, key))
             return bool(result.rowcount)
+        if kind == 'checksum':
+            self.checksum_index = None
         if hasattr(db, 'client'):
             return bool(db.client.hdel('scan_state:' + kind, key))
         return db.scan_state.pop((kind, key), None) is not None
@@ -260,6 +318,8 @@ class ScanStore:
             db.client.hset('scan_state:' + kind, key, value)
         else:
             db.scan_state[kind, key] = value
+        if kind == 'checksum' and self.checksum_index is not None:
+            self._index_path(self.checksum_index, key)
         return True
     # PERSIST ONLY CHANGED JSON DATA; RETURN WHETHER A WRITE WAS NEEDED ]
 # PERSIST SCANNER METADATA AND RESUME POSITIONS ]
@@ -558,11 +618,112 @@ class ScanControls:
             self.wake.set()
     # START FROM FOR SCAN CONTROLS ]
 # COORDINATE SCAN MODES AND PENDING WORK ]
+
+def network_mounts():
+    """Keep local submounts so the nearest mount determines the read policy."""
+    mounts = {}
+    try:
+        with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as source:
+            for line in source:
+                left, _, right = line.partition(' - ')
+                if not right:
+                    continue
+                path = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), left.split()[4])
+                mounts[path] = right.split()[0] in ('nfs', 'nfs4', 'cifs', 'smb3', 'fuse.sshfs')
+    except OSError:
+        return {}
+    return mounts if any(mounts.values()) else {}
+
+
+class MetadataWindow:
+    """Only stat calls run concurrently. The scanner consumes results in order."""
+    def __init__(self, scanner):
+        self.scanner = scanner
+        self.mounts = {} if scanner.image else network_mounts()
+        self.jobs = Queue()
+        self.pending = {}
+        self.workers = []
+
+    def remote(self, path):
+        if not self.mounts:
+            return False
+        real = get_real_path(path)
+        while real and real != '/':
+            if real in self.mounts:
+                return self.mounts[real]
+            real = real.rpartition('/')[0]
+        return self.mounts.get('/', False)
+
+    def work(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            path, future = job
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                if self.scanner.stop.is_set() or self.scanner.excluded(path) or self.scanner.trashed(path):
+                    future.set_result(None)
+                else:
+                    future.set_result(self.scanner.disk_info(path))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    def clear(self):
+        for _, future in self.pending.values():
+            future.cancel()
+        self.pending.clear()
+
+    def close(self):
+        self.clear()
+        for worker in self.workers:
+            self.jobs.put(None)
+
+    def read(self, path, upcoming, eligible):
+        scan = self.scanner
+        if not self.remote(path):
+            return scan.disk_info(path)
+        if not self.workers:
+            for _ in range(4):
+                worker = Thread(target=self.work, name='drive-network-stat', daemon=True)
+                worker.start()
+                self.workers.append(worker)
+        now = time.monotonic()
+        window = [path, *islice(upcoming, 7)]
+        for key, (started, future) in list(self.pending.items()):
+            # A long checksum or a change of order can invalidate read-ahead.
+            if key not in window or (future.done() and now - started > 1):
+                future.cancel()
+                del self.pending[key]
+        for key in window:
+            if key in self.pending:
+                continue
+            if key != path and (not eligible(key) or scan.excluded(key) or
+                                scan.trashed(key) or not self.remote(key)):
+                continue
+            future = Future()
+            self.pending[key] = now, future
+            self.jobs.put((key, future))
+        _, future = self.pending.pop(path)
+        while not future.done():
+            if not scan.enabled(scan.current_mode):
+                future.cancel()
+                return None, ''
+            try:
+                future.result(timeout=.05)
+            except TimeoutError:
+                continue
+        result = future.result()
+        return result if result is not None else (None, '')
+
+
 # DISCOVER AND VERIFY FILES IN BACKGROUND SCAN PASSES [
 class DriveScanner:
     """One disk worker with independently enabled discovery/metadata/hash passes."""
     # INITIALIZE DRIVE SCANNER [
     def __init__(self, db, path, events, stop, interval=5, controls=None, entries=(), root_names=(), timing=None, scan_roots=(), storage_path=None, image=None, checksum_progress=None):
+        self.metadata = None
         self.image = image
         self.checksum_progress = checksum_progress
         self.source = db
@@ -636,12 +797,16 @@ class DriveScanner:
                    for root in self.controls.trashed_paths)
 
     def emit(self, event):
+        previous = self.activity
         while not self.stop.is_set():
             try:
                 self.events.put(event, timeout=.1)
+                if self.activity is not previous:
+                    self.activity = (time.monotonic(), previous[1])
                 return
             except Full:
-                pass
+                if self.activity is previous:
+                    self.activity = (time.monotonic(), "Waiting for UI")
     # DELIVER SCANNER EVENTS WITH BACKPRESSURE ]
     # REPORT STATS FOR DRIVE SCANNER [
     def report_stats(self, *, path=None, read=0, completed_size=None, force=False, active=True):
@@ -749,7 +914,11 @@ class DriveScanner:
     def finish_startup_mode(self, mode):
         if (self.enabled(mode) and self.checkpoints.get(str(mode)) is None and
                 (mode != 2 or self.checkpoints.get('2-discovery') is None)):
-            self.controls.advance_startup(mode)
+            label = ('Lite', 'Medium', 'Heavy')[mode - 1]
+            self.report_activity(f'Building checksum index after {label}', force=True)
+            self.store.build_checksum_index()
+            if self.enabled(mode):
+                self.controls.advance_startup(mode)
     # FINISH STARTUP MODE ]
     # SAVE POSITIONS FOR DRIVE SCANNER [
     def save_positions(self):
@@ -757,6 +926,7 @@ class DriveScanner:
         if self.pending_heavy:
             self.flush_heavy(save_position=True)
         else:
+            self.report_activity('Saving scan position', self.storage_path)
             self.store.put('position', self.storage_path, self.checkpoints)
     # SAVE POSITIONS FOR DRIVE SCANNER ]
     # SELECT BUCKETS FOR DRIVE SCANNER [
@@ -937,6 +1107,7 @@ class DriveScanner:
             return
         db = self.store.db
         batch = list(self.pending_heavy.values())
+        self.report_activity(f"Saving {len(batch)} checksum results")
         newly_remembered = {entry.id for entry, _, _ in batch if entry.id not in self.remembered}
         paths_ready = self.paths_table_ready
         try:
@@ -1023,9 +1194,12 @@ class DriveScanner:
     # UPDATE PRIORITY FOR DRIVE SCANNER ]
     # SCAN ONCE FOR DRIVE SCANNER [
     def scan_once(self, db):
+        self.metadata = MetadataWindow(self)
         try:
             self._scan_once(db)
         finally:
+            self.metadata.close()
+            self.metadata = None
             try:
                 self.flush_discoveries()
                 if not self.heavy_flush_failed:
@@ -1036,7 +1210,8 @@ class DriveScanner:
     # SCAN ONCE FOR DRIVE SCANNER [
     def _scan_once(self, db):
         self.report_activity("Initializing scan storage", self.storage_path, force=True)
-        self.store = ScanStore(db)
+        if not hasattr(self, 'store') or self.store.db is not db or isinstance(db, SQLiteDBAdapter):
+            self.store = ScanStore(db)
         self.report_activity("Loading excluded database paths", force=True)
         if not self.trash_loaded:
             roots = set(self.controls.trashed_paths)
@@ -1098,6 +1273,8 @@ class DriveScanner:
                             self.update_priority(entry)
                     self.expert_initialized = True
                 self.scan_expert(db)
+                if self.expert_scanned:
+                    self.finish_startup_mode(mode)
             else:
                 self.verify_pending(db, mode)
                 self.finish_startup_mode(mode)
@@ -1108,6 +1285,8 @@ class DriveScanner:
     # SCAN ONCE FOR DRIVE SCANNER ]
     # VERIFY PENDING FOR DRIVE SCANNER [
     def verify_pending(self, db, mode):
+        self.metadata.clear()
+        self.report_activity('Preparing verification order', self.storage_path)
         checkpoint = self.checkpoints.get(str(mode))
         pending = (checkpoint['remaining'] if checkpoint is not None else list(self.entries))
         pending = [path for path in pending if path in self.entries and not self.entries[path].is_dir]
@@ -1121,7 +1300,12 @@ class DriveScanner:
                         not (node.info.get('hash') or node.info.get('hashinfo')))
             pending = [path for path in pending if needs_scan(path)]
         first = checkpoint.get('first') if checkpoint else None
-        new = {path for path in pending if self.baseline(db, path) is None} if mode == 3 else set()
+        new = set()
+        if mode == 3:
+            for path in pending:
+                self.report_activity('Looking up catalog metadata', path)
+                if self.baseline(db, path) is None:
+                    new.add(path)
         bucket_indices = {path: index for index, ids in enumerate(self.controls.buckets)
                           for path in ids} if mode == 3 and not (
                               self.controls.heavy_order == 'expert' and
@@ -1147,9 +1331,14 @@ class DriveScanner:
             if self.excluded(path) or self.trashed(path):
                 pending.remove(path)
                 continue
+            self.report_activity("Looking up catalog metadata", path)
             baseline = self.baseline(db, path)
             self.report_activity("Reading disk metadata", path)
-            disk_stat, error = self.disk_info(path)
+            disk_stat, error = self.metadata.read(path, iter(order), pending.__contains__)
+            if not self.enabled(mode):
+                first = path
+                break
+            self.report_activity("Verifying metadata", path)
             old = self.entries[path]
             entry = replace(old, progress=None, error='',
                             is_dir=stat.S_ISDIR(disk_stat.st_mode) if disk_stat else old.is_dir,
@@ -1159,6 +1348,7 @@ class DriveScanner:
                 self.report_stats(path=path, force=True)
                 self.emit(('entry', replace(entry, progress=0)))
             result = self.verify(entry, baseline, disk_stat, error)
+            self.report_activity("Publishing scan result", path)
             if self.excluded(path) or self.trashed(path):
                 self.prepared_heavy.pop(path, None)
                 pending.remove(path)
@@ -1234,6 +1424,15 @@ class DriveScanner:
         seen = set(checkpoint['seen']) if checkpoint else set()
         partial = bool(checkpoint and checkpoint.get('partial'))
         catalog_nodes = {}
+
+        def needs_metadata(candidate):
+            if candidate not in catalog_nodes:
+                return False
+            if new_only and candidate in self.entries and not self.entries[candidate].is_dir:
+                return False
+            node = catalog_nodes[candidate]
+            return node is None or node.is_dir or self.controls.read_known
+
         while stack and self.enabled(mode):
             path = stack[-1]
             if self.trashed(path):
@@ -1261,7 +1460,8 @@ class DriveScanner:
             # Known directories must still be enumerated to find new descendants.
             if path and (baseline is None or baseline.is_dir or self.controls.read_known):
                 self.report_activity("Reading disk metadata", path)
-                disk_stat, error = self.disk_info(path)
+                disk_stat, error = self.metadata.read(path, islice(reversed(stack), 1, None), needs_metadata)
+                self.report_activity("Processing file state", path)
             is_dir = stat.S_ISDIR(disk_stat.st_mode) if disk_stat else bool(baseline and baseline.is_dir)
             if path:
                 info = baseline.info if baseline else {}
@@ -1375,6 +1575,7 @@ class DriveScanner:
             read = 0
             last_event = 0
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+            self.report_activity("Opening file for checksum", entry.path)
             source = (self.image.open(entry.path) if self.image else
                       os.fdopen(os.open(get_real_path(entry.path), flags), 'rb'))
             with source as stream:
@@ -1388,9 +1589,11 @@ class DriveScanner:
                 if self.hash_started is None:
                     self.hash_started = time.monotonic()
                 while self.enabled(3) and not self.excluded(entry.path) and not self.trashed(entry.path):
+                    self.report_activity("Reading file contents", entry.path)
                     chunk = stream.read(1024 * 1024)
                     if not chunk:
                         break
+                    self.report_activity("Calculating checksum", entry.path)
                     hasher.update(chunk)
                     read += len(chunk)
                     self.report_stats(read=len(chunk))

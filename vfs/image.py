@@ -13,6 +13,26 @@ from threading import RLock
 from .nodes import VFSNode
 
 
+image_open_attempt = ContextVar("image_open_attempt", default=None)
+
+
+class ImageOpenAttempt:
+    """Allow Esc to interrupt startup without taking the blocked reader lock."""
+    def __init__(self):
+        self.cancelled = False
+        self.process = None
+
+    def attach(self, process):
+        self.process = process
+        if self.cancelled:
+            process.kill()
+
+    def cancel(self):
+        self.cancelled = True
+        if self.process is not None:
+            self.process.kill()
+
+
 image_open_progress = ContextVar("image_open_progress", default=None)
 
 
@@ -67,11 +87,16 @@ class DiskImage:
         self.directories = {}
         self.details = []
         self.partition_details = {}
+        attempt = image_open_attempt.get()
+        if attempt and attempt.cancelled:
+            raise InterruptedError('Image opening cancelled')
         self.process = subprocess.Popen(
             [python, Path(__file__).with_name('image_worker.py'), source, helper, *handlers],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._close = weakref.finalize(self, stop_reader, self.process)
         try:
+            if attempt:
+                attempt.attach(self.process)
             self.process.stdin.write((json.dumps(image_password.get()) + "\n").encode())
             self.list(self.root)
         except BaseException:

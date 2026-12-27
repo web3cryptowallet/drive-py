@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from vfs import VirtualFS
-from vfs.scanner import DriveScanner, ScanStore
+from vfs.scanner import DriveScanner, ScanControls, ScanStore
 
 
 class ChecksumDirectoryTests(unittest.TestCase):
@@ -23,6 +23,7 @@ class ChecksumDirectoryTests(unittest.TestCase):
                     for path in ('/a_%/file', '/a_%/child/missing', '/a_%/child/deep/file',
                                  '/a_OTHER/file', '/a_%other/file'):
                         store.put('checksum', path, value)
+                    store.build_checksum_index()
                     with patch('vfs.scanner.json.loads', wraps=json.loads) as decode:
                         files, dirs = store.checksum_directory('/a_%')
                     self.assertEqual(files, {'/a_%/file': value})
@@ -34,6 +35,47 @@ class ChecksumDirectoryTests(unittest.TestCase):
                 finally:
                     if backend == 'sqlite':
                         fs.db.conn.close()
+
+    def test_redis_index_batches_only_direct_values(self):
+        from unittest.mock import Mock
+        db = Mock()
+        db.client.hscan_iter.return_value = [(b'/a/b/file', 'invalid'), (b'/a/file', '{}')]
+        db.client.hmget.return_value = ['{}']
+        store = ScanStore(db)
+        store.build_checksum_index()
+        store.build_checksum_index()
+        self.assertEqual(store.checksum_directory('/a'), ({'/a/file': {}}, {'b'}))
+        db.client.hscan_iter.assert_called_once()
+        db.client.hmget.assert_called_once_with('scan_state:checksum', ['/a/file'])
+
+    def test_completed_modes_index_and_skip_subtrees(self):
+        with tempfile.TemporaryDirectory() as directory:
+            disk = Path(directory) / 'disk'
+            disk.mkdir()
+            (disk / 'file').write_text('abc')
+            fs = VirtualFS({'files': {}}, 'sqlite', db_path=str(disk.parent / 'cache'))
+            conn = fs.db.conn
+            self.addCleanup(conn.close)
+            scanner = DriveScanner(fs.db, str(disk), Queue(), Event(),
+                                   controls=ScanControls((True, True, True)))
+            scanner.scan_once(fs.db)
+            self.assertEqual([message for kind, message in scanner.events.queue
+                              if kind == 'activity' and message.startswith('Building checksum')],
+                             ['Building checksum index after ' + mode
+                              for mode in ('Lite', 'Medium', 'Heavy')])
+            store = ScanStore(fs.db)
+            self.assertTrue(store.has_checksum_index)
+            with conn:
+                conn.executemany("INSERT INTO scan_state VALUES ('checksum', ?, '{}')",
+                                 ((f'/scope/child/{i}',) for i in range(10000)))
+            store.put('checksum', '/scope/child0', {'size': 1})
+            # Abort a full descendant scan, but allow two short range seeks.
+            conn.set_progress_handler(lambda: 1, 1000)
+            try:
+                self.assertEqual(store.checksum_directory('/scope'),
+                                 ({'/scope/child0': {'size': 1}}, {'child'}))
+            finally:
+                conn.set_progress_handler(None, 0)
 
     def test_discovery_preserves_checksum_only_missing_descendants(self):
         with tempfile.TemporaryDirectory() as directory:

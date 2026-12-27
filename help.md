@@ -26,7 +26,9 @@ config.sh and restart to display registration order. Errors stay at the end.
 **(new)** marks a loaded plugin with no registrations.
 With drive-py-fs enabled, press **Enter** on a trusted disk image marked
 **↳**. The row shows **...opening** and the current stage, including filesystem
-detection, with a green rotating circle and elapsed seconds during opening. Choose a partition folder first, even for a single-partition image. Detected
+detection, with a green rotating circle and elapsed seconds during opening.
+Press **Esc** while opening to stop the reader and stay on the selected image.
+Choose a partition folder first, even for a single-partition image. Detected
 partitions with unknown or unsupported filesystems appear as entries with a
 size and a Quickview explanation. Linux swap appears as a separate partition
 with the `SWAPSPACE2` signature in Quickview. Press **F3** on any readable partition to toggle its raw hex preview.
@@ -672,13 +674,20 @@ After file scanning, the marker uses the live result: green for verified, orange
 for modified, red for missing and white for new/unverified. Active scan rotation
 is purple in Mode 2 (Medium), and gold in Lite and Heavy.
 
+On Linux NFS, SMB and SSHFS mounts, the scanner automatically overlaps up to
+four metadata reads. File contents are still read in scan order. The worker
+line distinguishes metadata lookup, file reads, checksum calculation, saving
+and waits for the interface. Fast stages can finish between screen updates.
+
 Saved checksums load on demand per directory, with up to 32 directories cached
 by the worker across passes. The worker log identifies the directory being
 loaded and its bucket number. During the lookup the map scrolls the **C**
 marker into view, keeping the selection and details in place. Lite checks
 directory contents and skips saving unchanged catalog entries.
-SQLite filters by path in the database; missing checksum-only descendants remain
-visible to discovery. Large directory subtrees may still require a key scan.
+After Lite, Medium and Heavy finish, the worker builds any missing checksum
+index automatically. SQLite saves the index in the database and skips over
+nested files while finding immediate child folders. The first build can take
+time on large databases. Memory and Redis keep the index for the worker session.
 
 When rotation ends, unverified Files rows use the normal file-list marker instead
 of the map's `?`. Modified/missing and other specific results keep their symbols.

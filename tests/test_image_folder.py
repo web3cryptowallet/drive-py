@@ -42,6 +42,52 @@ class ImageFolderTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 fs.db.conn.close()
 
+    async def test_escape_interrupts_blocked_image_worker(self):
+        import sys
+        from types import SimpleNamespace
+        from vfs.image import DiskImage
+
+        with tempfile.TemporaryDirectory() as folder, create_pipe_input() as pipe:
+            root = Path(folder)
+            path = root / 'blocked.vdi'
+            path.touch()
+            fs = VirtualFS(None, 'sqlite', db_path=str(root / 'cache.sqlite'))
+            self.addCleanup(fs.db.conn.close)
+            with patch.object(tui, 'HISTORY_PATH', root / 'history.llog'):
+                browser = tui.DriveBrowser(fs, path=folder, input=pipe, output=DummyOutput())
+            browser.plugins.readers['.vdi'] = SimpleNamespace(
+                open_image=lambda source: DiskImage(source, sys.executable, 'helper', []))
+            browser.refresh(path.name, update_info=False)
+            parent = fs.pwd()
+            app = asyncio.create_task(browser.app.run_async(set_exception_handler=False))
+            popen = subprocess.Popen
+
+            def blocked_worker(args, **kwargs):
+                return popen([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)
+
+            try:
+                await asyncio.sleep(.1)
+                with patch('vfs.image.subprocess.Popen', blocked_worker):
+                    browser.open()
+                    attempt = browser.image_attempt
+                    async with asyncio.timeout(3):
+                        while attempt.process is None:
+                            await asyncio.sleep(.01)
+                pipe.send_bytes(bytes([27]))
+                async with asyncio.timeout(3):
+                    while browser.opening_image or attempt.process.returncode is None:
+                        await asyncio.sleep(.01)
+                self.assertTrue(attempt.cancelled)
+                self.assertIsNone(browser.image_open_seconds)
+                self.assertEqual((fs.pwd(), browser.current_name()), (parent, path.name))
+                self.assertFalse(fs.images)
+                self.assertFalse(browser.pending_image_password)
+            finally:
+                browser.cancel_image_open()
+                if not app.done():
+                    browser.app.exit()
+                await app
+
     async def test_enter_scan_and_return(self):
         plugins = Path(__file__).resolve().parents[2] / 'drive-py-fs'
         if not (plugins / 'vdi.py').exists() or not all(shutil.which(x) for x in ('mkfs.ext4', 'qemu-img')):

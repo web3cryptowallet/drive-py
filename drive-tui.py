@@ -286,7 +286,8 @@ except ImportError as exc:
 from drive import load_log
 from vfs import VirtualFS, aliases, disabled_prefixes, format_size, prefixes, get_stat_info
 from vfs.video_preview import VideoPreview, probe_media_type
-from vfs.image import ImagePasswordRequired, image_open_progress, image_password
+from vfs.image import (ImageOpenAttempt, ImagePasswordRequired, image_open_attempt,
+                       image_open_progress, image_password)
 from vfs.paths import is_image_path
 from vfs.paths import get_real_path, get_stat_info
 from vfs.thumbnails import thumbnail, IMAGE_SUFFIXES, THUMBNAIL_SUFFIXES, MEDIA_SUFFIXES, VIDEO_SUFFIXES, AUDIO_SUFFIXES
@@ -1594,6 +1595,9 @@ class DriveBrowser:
                 bindings.add(key, filter=main_focused & (kwargs_filter if kwargs_filter is not None else Condition(lambda: True)), **kwargs)(handler)
         # REGISTER KEYBOARD ACTIONS FOR DRIVE BROWSER ]
 
+        bindings.add('escape', eager=True, filter=Condition(
+            lambda: not self.screen_stack and self.opening_image is not None))(
+                lambda event: self.cancel_image_open())
         password_focused = has_focus(self.image_password_input)
         bindings.add('enter', filter=password_focused, eager=True)(
             lambda event: self.submit_image_password())
@@ -1703,6 +1707,7 @@ class DriveBrowser:
                     if b.handler is not unknown_key}
         self.plugin_sort_by_name = plugin_sort_by_name
         self.opening_image = None
+        self.image_attempt = None
         self.image_open_seconds = None
         self.plugins = Plugins(plugin_dirs, {k.upper() if len(k) > 1 else k for k in reserved})
         for key in self.plugins.commands:
@@ -4031,7 +4036,23 @@ class DriveBrowser:
         else:
             self.open_catalog_image(location, path.name, selection)
 
-    async def open_disk_image(self, reader, path, password=None, restore=None, history=None):
+    def cancel_image_open(self):
+        if self.image_attempt is not None:
+            self.image_attempt.cancel()
+            self.image_attempt = None
+            self.opening_image = None
+            self.image_open_seconds = None
+            self.image_progress = ''
+            self.app.invalidate()
+
+    def open_disk_image(self, reader, path, password=None, restore=None, history=None):
+        # Register before scheduling so Enter followed immediately by Esc works.
+        self.image_attempt = ImageOpenAttempt()
+        return self._open_disk_image(self.image_attempt, reader, path, password, restore, history)
+
+    async def _open_disk_image(self, attempt, reader, path, password, restore, history):
+        if attempt.cancelled:
+            return
         parent = self.vfs.cwd
         name = self.current_name()
         timer_task = None
@@ -4041,6 +4062,8 @@ class DriveBrowser:
             async def tick_opening(start):
                 while True:
                     await asyncio.sleep(1)
+                    if attempt.cancelled:
+                        return
                     self.image_open_seconds = int(loop.time() - start)
                     self.app.invalidate()
 
@@ -4049,19 +4072,31 @@ class DriveBrowser:
             timer_task = self.app.create_background_task(tick_opening(loop.time()))
 
             def update(stage):
+                if self.image_attempt is not attempt:
+                    return
                 self.image_progress = ' ...' + stage
                 self.app.invalidate()
 
             def read():
                 token = image_open_progress.set(lambda stage: loop.call_soon_threadsafe(update, stage))
+                opening = image_open_attempt.set(attempt)
                 secret = image_password.set(password)
                 try:
                     return reader(path)
                 finally:
+                    image_open_attempt.reset(opening)
                     image_password.reset(secret)
                     image_open_progress.reset(token)
 
-            image = await background_call(read)
+            try:
+                image = await background_call(read)
+            except (Exception, SystemExit):
+                if attempt.cancelled:
+                    return
+                raise
+            if attempt.cancelled:
+                image.close()
+                return
             if self.vfs.cwd.id != parent.id or self.current_name() != name or self.screen_stack:
                 image.close()
                 return
@@ -4133,9 +4168,11 @@ class DriveBrowser:
         finally:
             if timer_task is not None:
                 timer_task.cancel()
-            self.image_open_seconds = None
-            self.opening_image = None
-            self.app.invalidate()
+            if self.image_attempt is attempt:
+                self.image_attempt = None
+                self.image_open_seconds = None
+                self.opening_image = None
+                self.app.invalidate()
     # OPEN DRIVE BROWSER ]
     # OPEN THE SELECTION USING THE DESKTOPS CONFIGURED FILE ASSOCIATION [
     def open_default(self):
